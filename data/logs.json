@@ -1,0 +1,37 @@
+[
+  {
+    "timestamp": "2026-10-31T10:00:01",
+    "service": "withdrawal-service",
+    "level": "INFO",
+    "correlation_id": "tx-123456",
+    "message": "Withdrawal request received"
+  },
+  {
+    "timestamp": "2026-10-31T10:00:03",
+    "service": "withdrawal-service",
+    "level": "INFO",
+    "correlation_id": "tx-123456",
+    "message": "Sending request to Kafka"
+  },
+  {
+    "timestamp": "2026-10-31T10:00:08",
+    "service": "payment-service",
+    "level": "ERROR",
+    "correlation_id": "tx-123456",
+    "message": "Timeout while processing payment"
+  },
+  {
+    "timestamp": "2026-10-31T10:00:09",
+    "service": "withdrawal-service",
+    "level": "WARNING",
+    "correlation_id": "tx-123456",
+    "message": "Waiting for payment confirmation"
+  },
+  {
+    "timestamp": "2026-10-31T10:01:00",
+    "service": "withdrawal-service",
+    "level": "INFO",
+    "correlation_id": "tx-999999",
+    "message": "Withdrawal completed"
+  }
+]
