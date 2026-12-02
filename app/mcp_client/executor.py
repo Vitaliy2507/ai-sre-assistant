@@ -33,6 +33,10 @@ class ToolExecutor:
         self._cache: dict[tuple[str, str], str] = {}
         self._lock = asyncio.Lock()
 
+    @classmethod
+    async def discover(cls, client: MCPClient) -> "ToolExecutor":
+        return cls(client, await client.list_tools())
+
     @property
     def tools(self) -> tuple[ToolDefinition, ...]:
         return tuple(tool for tool in self._discovered.values() if tool.name in READ_ONLY_TOOLS)
@@ -47,9 +51,9 @@ class ToolExecutor:
         try:
             validate(call.arguments, tool.input_schema, registry=Registry())
         except ValidationError as error:
-            return ToolResult(call, f"Invalid arguments for MCP tool {call.name}: {error.message}")
+            return ToolResult(call, f"Invalid arguments for MCP tool {call.name}: {error.message}", is_error=True)
         except (SchemaError, Unresolvable):
-            return ToolResult(call, f"Invalid input schema for MCP tool {call.name}")
+            return ToolResult(call, f"Invalid input schema for MCP tool {call.name}", is_error=True)
 
         try:
             signature = (
@@ -57,7 +61,7 @@ class ToolExecutor:
                 json.dumps(call.arguments, sort_keys=True, ensure_ascii=False, allow_nan=False),
             )
         except (ValueError, TypeError):
-            return ToolResult(call, f"Invalid JSON arguments for MCP tool {call.name}")
+            return ToolResult(call, f"Invalid JSON arguments for MCP tool {call.name}", is_error=True)
 
         async with self._lock:
             if signature in self._cache:
@@ -72,16 +76,17 @@ class ToolExecutor:
             try:
                 response = await self._client.call_tool(call)
             except Exception as error:
-                return ToolResult(call, f"MCP tool {call.name} failed: {error}")
+                return ToolResult(call, f"MCP tool {call.name} failed: {error}", is_error=True)
 
             content = "\n".join(
                 item.text for item in response.content if isinstance(item, TextContent)
             )
             if response.isError:
                 details = content or "No error details provided."
-                return ToolResult(call, f"MCP tool {call.name} returned an error.\n{details}")
+                return ToolResult(call, f"MCP tool {call.name} returned an error.\n{details}", is_error=True)
 
             # The existing filter tool also reports domain failures as plain text.
-            if call.name != "search_logs_by_filters" or not content.startswith("Error:"):
-                self._cache[signature] = content
+            if call.name == "search_logs_by_filters" and content.startswith("Error:"):
+                return ToolResult(call, content, is_error=True)
+            self._cache[signature] = content
             return ToolResult(call, content)

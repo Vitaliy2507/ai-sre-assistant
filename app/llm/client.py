@@ -24,6 +24,7 @@ class ToolCall:
 class ToolResult:
     call: ToolCall
     content: str
+    is_error: bool = False
 
     @property
     def call_id(self) -> str:
