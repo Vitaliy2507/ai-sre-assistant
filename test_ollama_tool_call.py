@@ -1,21 +1,15 @@
 
 import asyncio
-import json
 import httpx
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from mcp.types import TextContent
 from app.config import Settings
 from app.llm import (
-    LLMInvalidToolCall,
     LLMRequest,
     Message,
     TextMessage,
-    ToolDefinition,
-    ToolResult,
 )
 from app.llm.ollama import OllamaClient
+from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
 
@@ -158,188 +152,64 @@ async def main():
         ),
     ]
 
-    # Connect to MCP server
+    async with MCPClient.connect() as mcp_client:
+        executor = ToolExecutor(mcp_client, await mcp_client.list_tools())
 
-    server_params = StdioServerParameters(
-        command="python3",
-        args=["app/mcp_server.py"]
-    )
+        print("Registered MCP tools:")
+        for tool in executor.tools:
+            print(f"- {tool.name}")
 
-    async with stdio_client(server_params) as (read, write):
+        # Agent Loop
 
-        async with ClientSession(read, write) as session:
+        async with httpx.AsyncClient() as http_client:
+            client = OllamaClient(settings, http_client)
+            request = LLMRequest(
+                messages=messages,
+                system_instructions=SYSTEM_PROMPT,
+                tools=executor.tools,
+            )
 
-            await session.initialize()
+            for iteration in range(settings.max_agent_iterations):
 
-            # Discover available MCP tools
+                print(f"\n--- Agent iteration {iteration + 1} ---")
 
-            mcp_tools = await session.list_tools()
+                response = await client.complete(request)
+                assistant_message = response.message
+                tool_calls = assistant_message.tool_calls
 
-            tools = [
-                ToolDefinition(
-                    name=tool.name,
-                    description=tool.description or "",
-                    input_schema=tool.inputSchema,
+                # No more tool calls: model produced final answer
+
+                if not tool_calls:
+
+                    print("\nFinal LLM analysis:")
+                    print(assistant_message.content)
+
+                    break
+
+                # Preserve assistant message containing tool calls
+
+                messages.append(assistant_message)
+
+                # Execute requested tools
+
+                for tool_call in tool_calls:
+
+                    tool_name = tool_call.name
+                    arguments = tool_call.arguments
+
+                    print(f"\nRequested tool: {tool_name}")
+                    print(f"Arguments: {arguments}")
+
+                    result = await executor.execute(tool_call)
+                    print("\nMCP tool result:")
+                    print(result.content)
+                    messages.append(result)
+
+            else:
+
+                print(
+                    "\nMaximum agent iterations reached."
                 )
-                for tool in mcp_tools.tools
-            ]
-
-            available_tools = {
-                tool.name for tool in mcp_tools.tools
-            }
-
-            print("Registered MCP tools:")
-
-            for tool_name in available_tools:
-                print(f"- {tool_name}")
-
-            # Cache exact tool call results within this investigation.
-            # Key: (tool_name, serialized arguments)
-            # Value: actual MCP tool output
-
-            tool_call_results = {}
-            incident_context_ids = set()
-
-            # Agent Loop
-
-            async with httpx.AsyncClient() as http_client:
-                client = OllamaClient(settings, http_client)
-                request = LLMRequest(
-                    messages=messages,
-                    system_instructions=SYSTEM_PROMPT,
-                    tools=tools,
-                )
-
-                for iteration in range(settings.max_agent_iterations):
-
-                    print(f"\n--- Agent iteration {iteration + 1} ---")
-
-                    response = await client.complete(request)
-                    assistant_message = response.message
-                    tool_calls = assistant_message.tool_calls
-
-                    # No more tool calls: model produced final answer
-
-                    if not tool_calls:
-
-                        print("\nFinal LLM analysis:")
-                        print(assistant_message.content)
-
-                        break
-
-                    # Preserve assistant message containing tool calls
-
-                    messages.append(assistant_message)
-
-                    # Execute requested tools
-
-                    for tool_call in tool_calls:
-
-                        tool_name = tool_call.name
-                        arguments = tool_call.arguments
-
-                        print(f"\nRequested tool: {tool_name}")
-                        print(f"Arguments: {arguments}")
-
-                        # Validate tool name
-
-                        if tool_name not in available_tools:
-                            raise LLMInvalidToolCall(
-                                f"Unknown tool requested: {tool_name}"
-                            )
-
-                        # Cache by tool and arguments. ToolResult keeps each call's identity.
-
-                        call_signature = (
-                            tool_name,
-                            json.dumps(
-                                arguments,
-                                sort_keys=True,
-                                ensure_ascii=False
-                            )
-                        )
-
-                        # Prevent repeated incident context retrieval
-                        if tool_name == "get_incident_context":
-                            correlation_id = arguments.get("correlation_id")
-
-                            if correlation_id in incident_context_ids:
-                                print(
-                                    f"\nSkipping repeated incident context: "
-                                    f"{correlation_id}"
-                                )
-
-                                tool_output = tool_call_results[call_signature]
-
-                                messages.append(ToolResult(tool_call, tool_output))
-
-                                continue
-
-                        # Check whether this exact call was executed before
-                        if call_signature in tool_call_results:
-
-                            print(
-                                f"\nSkipping duplicate tool call: "
-                                f"{tool_name}"
-                            )
-
-                            tool_output = (
-                                "This exact tool call was already executed. "
-                                "Here is the cached result:\n"
-                                f"{tool_call_results[call_signature]}"
-                            )
-
-                        else:
-
-                            # Execute MCP tool
-
-                            try:
-                                result = await session.call_tool(
-                                    tool_name,
-                                    arguments
-                                )
-
-                                # Extract text from MCP response.
-                                tool_output = "\n".join(
-                                    item.text
-                                    for item in result.content
-                                    if isinstance(item, TextContent)
-                                )
-
-                                if result.isError:
-                                    tool_output = (
-                                        f"MCP tool {tool_name} returned an error.\n"
-                                        f"{tool_output or 'No error details provided.'}"
-                                    )
-                                else:
-                                    # Cache successful results only, so failed
-                                    # calls can be retried if needed.
-                                    tool_call_results[call_signature] = tool_output
-                                    if tool_name == "get_incident_context":
-                                        correlation_id = arguments.get(
-                                            "correlation_id"
-                                        )
-                                        if correlation_id is not None:
-                                            incident_context_ids.add(correlation_id)
-
-                                print("\nMCP tool result:")
-                                print(tool_output)
-                            except Exception as error:
-                                tool_output = (
-                                    f"MCP tool {tool_name} failed: {error}"
-                                )
-                                print("\nMCP tool error:")
-                                print(tool_output)
-
-                        # Return tool result to the LLM
-
-                        messages.append(ToolResult(tool_call, tool_output))
-
-                else:
-
-                    print(
-                        "\nMaximum agent iterations reached."
-                    )
 
 
 if __name__ == "__main__":
