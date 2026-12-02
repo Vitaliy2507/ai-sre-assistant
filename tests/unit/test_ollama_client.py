@@ -91,14 +91,45 @@ def test_tool_calls_preserve_arguments_and_order(names: tuple[str, ...]) -> None
 
     response = complete(handler, LLMRequest([TextMessage("user", "Investigate")], tools=tools))
 
-    assert response.message == AssistantMessage(
-        "", tuple(ToolCall(name, arguments) for name in names), "Need diagnostics"
+    assert response.message.content == ""
+    assert response.message.reasoning == "Need diagnostics"
+    assert [(call.name, call.arguments) for call in response.message.tool_calls] == [
+        (name, arguments) for name in names
+    ]
+
+
+def test_identical_calls_get_distinct_ids_and_keep_provider_id() -> None:
+    function = {"name": "search_logs", "arguments": {"service": "payment"}}
+    response = complete(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "provider-call", "function": function},
+                        {"function": function},
+                        {"function": function},
+                    ],
+                }
+            },
+        )
     )
+
+    calls = response.message.tool_calls
+    assert [call.name for call in calls] == ["search_logs"] * 3
+    assert [call.arguments for call in calls] == [function["arguments"]] * 3
+    assert calls[0].call_id == "provider-call"
+    assert all(call.call_id for call in calls)
+    assert len({call.call_id for call in calls}) == 3
 
 
 def test_tool_results_and_assistant_history_are_sent_in_order() -> None:
-    first = ToolCall("search_logs", {"service": "payment"})
-    second = ToolCall("get_context", {"id": "123"})
+    first = ToolCall("search_logs", {"service": "payment"}, call_id="provider-call")
+    second = ToolCall("search_logs", {"service": "payment"})
+    results = [ToolResult(first, "Log output"), ToolResult(second, "Cached log output")]
+    assert [result.call_id for result in results] == [first.call_id, second.call_id]
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert json.loads(request.content)["messages"] == [
@@ -109,11 +140,11 @@ def test_tool_results_and_assistant_history_are_sent_in_order() -> None:
                 "thinking": "Need diagnostics",
                 "tool_calls": [
                     {"function": {"name": "search_logs", "arguments": {"service": "payment"}}},
-                    {"function": {"name": "get_context", "arguments": {"id": "123"}}},
+                    {"function": {"name": "search_logs", "arguments": {"service": "payment"}}},
                 ],
             },
             {"role": "tool", "content": "Log output"},
-            {"role": "tool", "content": "Incident context"},
+            {"role": "tool", "content": "Cached log output"},
         ]
         return httpx.Response(
             200, json={"message": {"role": "assistant", "content": "Final analysis"}}
@@ -124,8 +155,7 @@ def test_tool_results_and_assistant_history_are_sent_in_order() -> None:
         LLMRequest([
             TextMessage("user", "Investigate"),
             AssistantMessage("", (first, second), "Need diagnostics"),
-            ToolResult(first, "Log output"),
-            ToolResult(second, "Incident context"),
+            *results,
         ]),
     )
     assert response.message.content == "Final analysis"
@@ -154,6 +184,24 @@ def test_malformed_response(body: bytes) -> None:
         complete(lambda request: httpx.Response(200, content=body))
 
 
+@pytest.mark.parametrize("content", ["", " \t\n"])
+def test_empty_final_response_is_rejected(content: str) -> None:
+    with pytest.raises(LLMResponseError, match="neither text nor tool calls"):
+        complete(
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "role": "assistant",
+                        "content": content,
+                        "thinking": "Reasoning alone is insufficient",
+                        "tool_calls": [],
+                    }
+                },
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "calls",
     [
@@ -162,6 +210,11 @@ def test_malformed_response(body: bytes) -> None:
         [{"function": {"name": " ", "arguments": {}}}],
         [{"function": {"name": "search_logs", "arguments": "not an object"}}],
         [{"function": {"name": "search_logs"}}],
+        [{"id": 123, "function": {"name": "search_logs", "arguments": {}}}],
+        [
+            {"id": "duplicate", "function": {"name": "search_logs", "arguments": {}}},
+            {"id": "duplicate", "function": {"name": "get_context", "arguments": {}}},
+        ],
     ],
 )
 def test_invalid_tool_call(calls: object) -> None:

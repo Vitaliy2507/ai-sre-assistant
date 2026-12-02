@@ -248,7 +248,7 @@ async def main():
                                 f"Unknown tool requested: {tool_name}"
                             )
 
-                        # Create deterministic call signature
+                        # Cache by tool and arguments. ToolResult keeps each call's identity.
 
                         call_signature = (
                             tool_name,

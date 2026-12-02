@@ -70,7 +70,7 @@ class OllamaClient:
 
 def _encode_message(message: Message) -> dict[str, JsonValue]:
     if isinstance(message, ToolResult):
-        # Preserve the experimental agent's ordered, content-only tool results.
+        # Preserve the existing ordered exchange with Ollama.
         return {"role": "tool", "content": message.content}
     if isinstance(message, AssistantMessage):
         encoded: dict[str, JsonValue] = {
@@ -96,10 +96,14 @@ def _decode_message(data: object) -> AssistantMessage:
     if not isinstance(raw_calls, list):
         raise LLMInvalidToolCall("Ollama tool_calls must be a list")
     tool_calls = tuple(_decode_tool_call(call) for call in raw_calls)
+    if len({call.call_id for call in tool_calls}) != len(tool_calls):
+        raise LLMInvalidToolCall("Ollama returned duplicate tool call identifiers")
 
-    content = message.get("content", "" if tool_calls else None)
+    content = message.get("content", "")
     if not isinstance(content, str):
         raise LLMResponseError("Ollama assistant content must be a string")
+    if not tool_calls and not content.strip():
+        raise LLMResponseError("Ollama assistant response contains neither text nor tool calls")
     reasoning = message.get("thinking")
     if reasoning is not None and not isinstance(reasoning, str):
         raise LLMResponseError("Ollama assistant thinking must be a string")
@@ -121,4 +125,9 @@ def _decode_tool_call(call: object) -> ToolCall:
     if not isinstance(arguments, dict):
         raise LLMInvalidToolCall("Ollama tool call arguments must be a JSON object")
 
+    call_id = call.get("id")
+    if call_id is not None and not isinstance(call_id, str):
+        raise LLMInvalidToolCall("Ollama tool call identifier must be a string")
+    if call_id and call_id.strip():
+        return ToolCall(name=name, arguments=arguments, call_id=call_id)
     return ToolCall(name=name, arguments=arguments)

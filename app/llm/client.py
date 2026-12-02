@@ -1,6 +1,7 @@
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
+from uuid import uuid4
 
 from pydantic import JsonValue
 
@@ -16,12 +17,17 @@ class ToolDefinition:
 class ToolCall:
     name: str
     arguments: dict[str, JsonValue]
+    call_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 @dataclass(frozen=True)
 class ToolResult:
     call: ToolCall
     content: str
+
+    @property
+    def call_id(self) -> str:
+        return self.call.call_id
 
 
 @dataclass(frozen=True)
