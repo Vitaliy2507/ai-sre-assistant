@@ -1,0 +1,187 @@
+import asyncio
+import json
+from collections.abc import Callable
+
+import httpx
+import pytest
+
+from app.config import Settings
+from app.llm import (
+    AssistantMessage,
+    LLMHTTPError,
+    LLMInvalidToolCall,
+    LLMRequest,
+    LLMResponse,
+    LLMResponseError,
+    LLMTimeoutError,
+    TextMessage,
+    ToolCall,
+    ToolDefinition,
+    ToolResult,
+)
+from app.llm.ollama import OllamaClient
+
+
+def complete(
+    handler: Callable[[httpx.Request], httpx.Response],
+    request: LLMRequest | None = None,
+    settings: Settings | None = None,
+) -> LLMResponse:
+    async def run() -> LLMResponse:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            return await OllamaClient(
+                settings or Settings(_env_file=None), http
+            ).complete(request or LLMRequest(messages=[TextMessage("user", "Investigate")]))
+
+    return asyncio.run(run())
+
+
+def test_text_response_and_system_instructions() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["stream"] is False
+        assert "tools" not in payload
+        assert payload["messages"] == [
+            {"role": "system", "content": "Use evidence"},
+            {"role": "user", "content": "Investigate"},
+        ]
+        return httpx.Response(
+            200, json={"message": {"role": "assistant", "content": "Analysis"}}
+        )
+
+    response = complete(
+        handler,
+        LLMRequest(
+            messages=[TextMessage("user", "Investigate")],
+            system_instructions="Use evidence",
+        ),
+    )
+    assert response == LLMResponse(AssistantMessage("Analysis"))
+
+
+@pytest.mark.parametrize("names", [("search_logs",), ("search_logs", "get_context")])
+def test_tool_calls_preserve_arguments_and_order(names: tuple[str, ...]) -> None:
+    schema = {"type": "object", "properties": {"service": {"type": "string"}}}
+    tools = [ToolDefinition(name, "Read diagnostics", schema) for name in names]
+    arguments = {"service": "payment", "filters": ["error", {"recent": True}]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["tools"] == [
+            {
+                "type": "function",
+                "function": {
+                    "name": name, "description": "Read diagnostics", "parameters": schema
+                },
+            }
+            for name in names
+        ]
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "thinking": "Need diagnostics",
+                    "tool_calls": [
+                        {"function": {"name": name, "arguments": arguments}}
+                        for name in names
+                    ],
+                }
+            },
+        )
+
+    response = complete(handler, LLMRequest([TextMessage("user", "Investigate")], tools=tools))
+
+    assert response.message == AssistantMessage(
+        "", tuple(ToolCall(name, arguments) for name in names), "Need diagnostics"
+    )
+
+
+def test_tool_results_and_assistant_history_are_sent_in_order() -> None:
+    first = ToolCall("search_logs", {"service": "payment"})
+    second = ToolCall("get_context", {"id": "123"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["messages"] == [
+            {"role": "user", "content": "Investigate"},
+            {
+                "role": "assistant",
+                "content": "",
+                "thinking": "Need diagnostics",
+                "tool_calls": [
+                    {"function": {"name": "search_logs", "arguments": {"service": "payment"}}},
+                    {"function": {"name": "get_context", "arguments": {"id": "123"}}},
+                ],
+            },
+            {"role": "tool", "content": "Log output"},
+            {"role": "tool", "content": "Incident context"},
+        ]
+        return httpx.Response(
+            200, json={"message": {"role": "assistant", "content": "Final analysis"}}
+        )
+
+    response = complete(
+        handler,
+        LLMRequest([
+            TextMessage("user", "Investigate"),
+            AssistantMessage("", (first, second), "Need diagnostics"),
+            ToolResult(first, "Log output"),
+            ToolResult(second, "Incident context"),
+        ]),
+    )
+    assert response.message.content == "Final analysis"
+
+
+def test_http_error() -> None:
+    with pytest.raises(LLMHTTPError) as error:
+        complete(lambda request: httpx.Response(503, text="Unavailable"))
+    assert error.value.status_code == 503
+
+
+def test_timeout() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("Timed out", request=request)
+
+    with pytest.raises(LLMTimeoutError):
+        complete(handler)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not JSON", b"[]", b"{}", b'{"message":{"role":"assistant","content":12}}'],
+)
+def test_malformed_response(body: bytes) -> None:
+    with pytest.raises(LLMResponseError):
+        complete(lambda request: httpx.Response(200, content=body))
+
+
+@pytest.mark.parametrize(
+    "calls",
+    [
+        {},
+        [None],
+        [{"function": {"name": " ", "arguments": {}}}],
+        [{"function": {"name": "search_logs", "arguments": "not an object"}}],
+        [{"function": {"name": "search_logs"}}],
+    ],
+)
+def test_invalid_tool_call(calls: object) -> None:
+    with pytest.raises(LLMInvalidToolCall):
+        complete(
+            lambda request: httpx.Response(
+                200, json={"message": {"role": "assistant", "tool_calls": calls}}
+            )
+        )
+
+
+def test_configuration_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example.com/proxy/")
+    monkeypatch.setenv("LLM_MODEL", "custom-model")
+    monkeypatch.setenv("LLM_REQUEST_TIMEOUT", "7.5")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://llm.example.com/proxy/api/chat"
+        assert json.loads(request.content)["model"] == "custom-model"
+        assert request.extensions["timeout"]["read"] == 7.5
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "OK"}})
+
+    assert complete(handler, settings=Settings(_env_file=None)).message.content == "OK"

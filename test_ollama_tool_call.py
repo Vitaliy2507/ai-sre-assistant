@@ -6,14 +6,17 @@ import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
+from app.config import Settings
+from app.llm import (
+    LLMInvalidToolCall,
+    LLMRequest,
+    Message,
+    TextMessage,
+    ToolDefinition,
+    ToolResult,
+)
+from app.llm.ollama import OllamaClient
 from app.rag.context import build_runbook_context
-
-
-# Configuration
-
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL = "qwen3:8b"
-MAX_ITERATIONS = 5
 
 
 # System prompt
@@ -131,6 +134,7 @@ Produce a final incident report using the required structure.
 
 
 async def main():
+    settings = Settings()
 
     runbook_context = await build_runbook_context(
         query=(
@@ -143,19 +147,15 @@ async def main():
     print("\n--- Retrieved RAG context ---")
     print(runbook_context)
 
-    messages = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT,
-        },
-        {
-            "role": "user",
-            "content": (
+    messages: list[Message] = [
+        TextMessage(
+            role="user",
+            content=(
                 f"{USER_PROMPT}\n\n"
                 "Reference knowledge base documents:\n"
                 f"{runbook_context}"
             ),
-        },
+        ),
     ]
 
     # Connect to MCP server
@@ -176,14 +176,11 @@ async def main():
             mcp_tools = await session.list_tools()
 
             tools = [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": tool.name,
-                        "description": tool.description or "",
-                        "parameters": tool.inputSchema
-                    }
-                }
+                ToolDefinition(
+                    name=tool.name,
+                    description=tool.description or "",
+                    input_schema=tool.inputSchema,
+                )
                 for tool in mcp_tools.tools
             ]
 
@@ -205,41 +202,28 @@ async def main():
 
             # Agent Loop
 
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient() as http_client:
+                client = OllamaClient(settings, http_client)
+                request = LLMRequest(
+                    messages=messages,
+                    system_instructions=SYSTEM_PROMPT,
+                    tools=tools,
+                )
 
-                for iteration in range(MAX_ITERATIONS):
+                for iteration in range(settings.max_agent_iterations):
 
                     print(f"\n--- Agent iteration {iteration + 1} ---")
 
-                    response = await client.post(
-                        OLLAMA_URL,
-                        json={
-                            "model": MODEL,
-                            "messages": messages,
-                            "tools": tools,
-                            "stream": False
-                        }
-                    )
-
-                    response.raise_for_status()
-
-                    assistant_message = response.json()["message"]
-
-                    tool_calls = assistant_message.get(
-                        "tool_calls", []
-                    )
+                    response = await client.complete(request)
+                    assistant_message = response.message
+                    tool_calls = assistant_message.tool_calls
 
                     # No more tool calls: model produced final answer
 
                     if not tool_calls:
 
                         print("\nFinal LLM analysis:")
-                        print(
-                            assistant_message.get(
-                                "content",
-                                "No response"
-                            )
-                        )
+                        print(assistant_message.content)
 
                         break
 
@@ -251,10 +235,8 @@ async def main():
 
                     for tool_call in tool_calls:
 
-                        function = tool_call["function"]
-
-                        tool_name = function["name"]
-                        arguments = function["arguments"]
+                        tool_name = tool_call.name
+                        arguments = tool_call.arguments
 
                         print(f"\nRequested tool: {tool_name}")
                         print(f"Arguments: {arguments}")
@@ -262,7 +244,7 @@ async def main():
                         # Validate tool name
 
                         if tool_name not in available_tools:
-                            raise ValueError(
+                            raise LLMInvalidToolCall(
                                 f"Unknown tool requested: {tool_name}"
                             )
 
@@ -289,10 +271,7 @@ async def main():
 
                                 tool_output = tool_call_results[call_signature]
 
-                                messages.append({
-                                    "role": "tool",
-                                    "content": tool_output
-                                })
+                                messages.append(ToolResult(tool_call, tool_output))
 
                                 continue
 
@@ -354,12 +333,7 @@ async def main():
 
                         # Return tool result to the LLM
 
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "content": tool_output
-                            }
-                        )
+                        messages.append(ToolResult(tool_call, tool_output))
 
                 else:
 

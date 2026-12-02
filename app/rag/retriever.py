@@ -1,6 +1,7 @@
 import math
 from dataclasses import dataclass
 
+from app.config import Settings
 from app.rag.embeddings import EmbeddingClient
 from app.rag.loader import Runbook, load_runbooks
 
@@ -31,16 +32,21 @@ def cosine_similarity(
 
 
 class RunbookRetriever:
-    def __init__(self):
-        self.embedding_client = EmbeddingClient()
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings if settings is not None else Settings()
+        self.embedding_client = EmbeddingClient(settings=self.settings)
 
     async def search(
         self,
         query: str,
         service: str | None = None,
-        top_k: int = 3,
-        min_score: float = 0.65,
+        top_k: int | None = None,
+        min_score: float | None = None,
     ) -> list[SearchResult]:
+        if top_k is None:
+            top_k = self.settings.rag_top_k
+        if min_score is None:
+            min_score = self.settings.rag_min_similarity_score
 
         runbooks = [
             rb for rb in load_runbooks()

@@ -1,0 +1,98 @@
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.config import Settings
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.chdir(tmp_path)
+    for field in Settings.model_fields:
+        monkeypatch.delenv(field.upper(), raising=False)
+        monkeypatch.delenv(field, raising=False)
+
+
+def test_defaults_without_dotenv() -> None:
+    settings = Settings()
+
+    assert str(settings.llm_base_url).rstrip("/") == "http://localhost:11434"
+    assert settings.llm_model == "qwen3:8b"
+    assert settings.llm_request_timeout == 120.0
+    assert str(settings.embedding_base_url).rstrip("/") == "http://localhost:11434"
+    assert settings.embedding_model == "nomic-embed-text"
+    assert settings.embedding_request_timeout == 30.0
+    assert settings.max_agent_iterations == 5
+    assert settings.rag_top_k == 3
+    assert settings.rag_min_similarity_score == 0.65
+
+
+def test_environment_overrides_all_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    overrides = {
+        "LLM_BASE_URL": "https://llm.example.com/proxy/",
+        "LLM_MODEL": "chat-model",
+        "LLM_REQUEST_TIMEOUT": "45.5",
+        "EMBEDDING_BASE_URL": "https://embeddings.example.com",
+        "EMBEDDING_MODEL": "embedding-model",
+        "EMBEDDING_REQUEST_TIMEOUT": "15",
+        "MAX_AGENT_ITERATIONS": "7",
+        "RAG_TOP_K": "4",
+        "RAG_MIN_SIMILARITY_SCORE": "0.8",
+    }
+    for name, value in overrides.items():
+        monkeypatch.setenv(name, value)
+
+    settings = Settings()
+
+    assert str(settings.llm_base_url) == "https://llm.example.com/proxy/"
+    assert settings.llm_model == "chat-model"
+    assert settings.llm_request_timeout == 45.5
+    assert str(settings.embedding_base_url).rstrip("/") == "https://embeddings.example.com"
+    assert settings.embedding_model == "embedding-model"
+    assert settings.embedding_request_timeout == 15
+    assert settings.max_agent_iterations == 7
+    assert settings.rag_top_k == 4
+    assert settings.rag_min_similarity_score == 0.8
+
+
+def test_dotenv_and_environment_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / ".env").write_text(
+        "LLM_MODEL=file-model\nRAG_TOP_K=6\nUNRELATED_SETTING=1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LLM_MODEL", "environment-model")
+
+    settings = Settings()
+
+    assert settings.llm_model == "environment-model"
+    assert settings.rag_top_k == 6
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("llm_base_url", "localhost:11434"),
+        ("embedding_base_url", "ftp://localhost"),
+        ("embedding_base_url", "http://localhost?query=value"),
+        ("llm_model", " "),
+        ("embedding_model", ""),
+        ("llm_request_timeout", "inf"),
+        ("embedding_request_timeout", "0"),
+        ("max_agent_iterations", "-1"),
+        ("rag_top_k", "1.5"),
+        ("rag_min_similarity_score", "1.01"),
+        ("rag_min_similarity_score", "-1.01"),
+    ],
+)
+def test_invalid_environment_value(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: str
+) -> None:
+    monkeypatch.setenv(field.upper(), value)
+
+    with pytest.raises(ValidationError) as error:
+        Settings()
+
+    assert error.value.errors()[0]["loc"] == (field,)
