@@ -1,4 +1,5 @@
 import httpx
+from anyio import CancelScope
 
 from app.config import Settings
 
@@ -27,15 +28,17 @@ class EmbeddingClient:
         if not text.strip():
             raise ValueError("Embedding input cannot be empty")
 
-        async with httpx.AsyncClient(timeout=self.request_timeout) as client:
-            response = await client.post(
-                f"{self.base_url}/api/embed",
-                json={
-                    "model": self.model,
-                    "input": text,
-                },
-            )
-
-            response.raise_for_status()
-
-            return response.json()["embeddings"][0]
+        with CancelScope() as cleanup:
+            async with httpx.AsyncClient(timeout=self.request_timeout) as client:
+                try:
+                    response = await client.post(
+                        f"{self.base_url}/api/embed",
+                        json={
+                            "model": self.model,
+                            "input": text,
+                        },
+                    )
+                    response.raise_for_status()
+                    return response.json()["embeddings"][0]
+                finally:
+                    cleanup.shield = True

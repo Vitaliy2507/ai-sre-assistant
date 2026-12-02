@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from anyio import CancelScope, get_cancelled_exc_class
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, PaginatedRequestParams
@@ -21,10 +22,22 @@ class MCPClient:
     async def connect(cls) -> AsyncIterator["MCPClient"]:
         server = Path(__file__).resolve().parents[1] / "mcp_server.py"
         params = StdioServerParameters(command=sys.executable, args=[str(server)])
-        async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                yield cls(session)
+        cancellation: BaseException | None = None
+        with CancelScope() as cleanup:
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    try:
+                        await session.initialize()
+                        yield cls(session)
+                    except get_cancelled_exc_class() as error:
+                        cancellation = error
+                    finally:
+                        # Shield shutdown inside the same task and outside MCP's scopes.
+                        cleanup.shield = True
+        if cancellation is not None:
+            # MCP cancels its own task group during shutdown. Propagate the caller's
+            # cancellation after that group has exited.
+            raise cancellation
 
     async def list_tools(self) -> list[ToolDefinition]:
         tools = []
