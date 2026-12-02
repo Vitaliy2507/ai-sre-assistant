@@ -1,0 +1,12 @@
+replicaCount: 5
+
+image:
+  repository: nginx
+  tag: "1.27"
+
+containerPort: 80
+
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 80
