@@ -3,4 +3,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .env
+.env.jenkins
 .DS_Store
