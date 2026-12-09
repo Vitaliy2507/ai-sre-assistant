@@ -1,0 +1,22 @@
+[
+  {
+    "query": "Payment processing is slow and confirmations are pending",
+    "service": "payment-service",
+    "expected_runbooks": ["RB-001"]
+  },
+  {
+    "query": "Database connection pool is exhausted",
+    "service": "payment-service",
+    "expected_runbooks": ["RB-002"]
+  },
+  {
+    "query": "Kafka consumer lag is increasing",
+    "service": "payment-service",
+    "expected_runbooks": []
+  },
+  {
+    "query": "SSL certificate has expired",
+    "service": "payment-service",
+    "expected_runbooks": []
+  }
+]
