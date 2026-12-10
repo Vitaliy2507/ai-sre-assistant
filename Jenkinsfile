@@ -29,6 +29,24 @@ pipeline {
                 sh '.venv/bin/python -m pytest -q'
             }
         }
+
+        stage('Build image') {
+            steps {
+                sh '''
+                    buildctl \
+                        --addr tcp://buildkit:1234 \
+                        build \
+                        --frontend dockerfile.v0 \
+                        --local context=. \
+                        --local dockerfile=. \
+                        --opt platform=linux/arm64 \
+                        --output type=oci,dest=ai-sre-assistant.tar
+                '''
+
+                archiveArtifacts artifacts: 'ai-sre-assistant.tar',
+                                fingerprint: true
+            }
+        }
     }
 
     post {

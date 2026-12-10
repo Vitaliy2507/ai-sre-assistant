@@ -25,5 +25,19 @@ services:
       JENKINS_WEB_SOCKET: "true"
       JENKINS_AGENT_WORKDIR: /home/jenkins/agent
 
+  buildkit:
+    image: moby/buildkit:rootless
+    container_name: jenkins-buildkit
+    restart: unless-stopped
+    security_opt:
+      - seccomp=unconfined
+    command:
+      - --addr
+      - tcp://0.0.0.0:1234
+      - --oci-worker-no-process-sandbox
+    volumes:
+      - buildkit_cache:/home/user/.local/share/buildkit
+
 volumes:
   jenkins_home:
+  buildkit_cache:
