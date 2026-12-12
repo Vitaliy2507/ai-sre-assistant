@@ -12,7 +12,14 @@ pipeline {
     stages {
         stage('Checkout') {
             steps {
-                checkout scm
+                script {
+                    def scmMetadata = checkout scm
+                    env.SCM_BRANCH = scmMetadata?.GIT_BRANCH ?: ''
+                    echo "SCM_BRANCH=${env.SCM_BRANCH ?: '(unset)'}"
+                    echo "BRANCH_NAME=${env.BRANCH_NAME ?: '(unset)'}"
+                    echo "CHANGE_ID=${env.CHANGE_ID ?: '(unset)'}"
+                    echo "TAG_NAME=${env.TAG_NAME ?: '(unset)'}"
+                }
             }
         }
 
@@ -33,7 +40,7 @@ pipeline {
         stage('Build and publish image') {
             when {
                 allOf {
-                    expression { env.GIT_BRANCH == 'origin/main' }
+                    expression { env.SCM_BRANCH == 'origin/main' }
                     not { changeRequest() }
                     not { buildingTag() }
                 }
