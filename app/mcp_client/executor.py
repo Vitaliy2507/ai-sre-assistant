@@ -8,6 +8,7 @@ from referencing import Registry
 from referencing.exceptions import Unresolvable
 
 from app.llm import ToolCall, ToolDefinition, ToolResult
+from app.llm.client import ToolExecutionStatus
 
 from .client import MCPClient
 
@@ -51,9 +52,19 @@ class ToolExecutor:
         try:
             validate(call.arguments, tool.input_schema, registry=Registry())
         except ValidationError as error:
-            return ToolResult(call, f"Invalid arguments for MCP tool {call.name}: {error.message}", is_error=True)
+            return ToolResult(
+                call,
+                f"Invalid arguments for MCP tool {call.name}: {error.message}",
+                is_error=True,
+                execution_status=ToolExecutionStatus.INVALID,
+            )
         except (SchemaError, Unresolvable):
-            return ToolResult(call, f"Invalid input schema for MCP tool {call.name}", is_error=True)
+            return ToolResult(
+                call,
+                f"Invalid input schema for MCP tool {call.name}",
+                is_error=True,
+                execution_status=ToolExecutionStatus.INVALID,
+            )
 
         try:
             signature = (
@@ -61,7 +72,12 @@ class ToolExecutor:
                 json.dumps(call.arguments, sort_keys=True, ensure_ascii=False, allow_nan=False),
             )
         except (ValueError, TypeError):
-            return ToolResult(call, f"Invalid JSON arguments for MCP tool {call.name}", is_error=True)
+            return ToolResult(
+                call,
+                f"Invalid JSON arguments for MCP tool {call.name}",
+                is_error=True,
+                execution_status=ToolExecutionStatus.INVALID,
+            )
 
         async with self._lock:
             if signature in self._cache:
@@ -71,22 +87,49 @@ class ToolExecutor:
                         "This exact tool call was already executed. "
                         f"Here is the cached result:\n{content}"
                     )
-                return ToolResult(call, content)
+                return ToolResult(
+                    call,
+                    content,
+                    execution_status=ToolExecutionStatus.CACHED,
+                )
 
             try:
                 response = await self._client.call_tool(call)
             except Exception as error:
-                return ToolResult(call, f"MCP tool {call.name} failed: {error}", is_error=True)
+                return ToolResult(
+                    call,
+                    f"MCP tool {call.name} failed: {error}",
+                    is_error=True,
+                    execution_status=ToolExecutionStatus.FAILED,
+                    mcp_attempted=True,
+                )
 
             content = "\n".join(
                 item.text for item in response.content if isinstance(item, TextContent)
             )
             if response.isError:
                 details = content or "No error details provided."
-                return ToolResult(call, f"MCP tool {call.name} returned an error.\n{details}", is_error=True)
+                return ToolResult(
+                    call,
+                    f"MCP tool {call.name} returned an error.\n{details}",
+                    is_error=True,
+                    execution_status=ToolExecutionStatus.FAILED,
+                    mcp_attempted=True,
+                )
 
             # The existing filter tool also reports domain failures as plain text.
             if call.name == "search_logs_by_filters" and content.startswith("Error:"):
-                return ToolResult(call, content, is_error=True)
+                return ToolResult(
+                    call,
+                    content,
+                    is_error=True,
+                    execution_status=ToolExecutionStatus.FAILED,
+                    mcp_attempted=True,
+                )
             self._cache[signature] = content
-            return ToolResult(call, content)
+            return ToolResult(
+                call,
+                content,
+                execution_status=ToolExecutionStatus.EXECUTED,
+                mcp_attempted=True,
+            )

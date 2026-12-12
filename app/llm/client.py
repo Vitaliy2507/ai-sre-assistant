@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import uuid4
+from enum import StrEnum
 
 from pydantic import JsonValue
 
@@ -19,12 +20,19 @@ class ToolCall:
     arguments: dict[str, JsonValue]
     call_id: str = field(default_factory=lambda: uuid4().hex)
 
+class ToolExecutionStatus(StrEnum):
+    EXECUTED = "executed"
+    CACHED = "cached"
+    INVALID = "invalid"
+    FAILED = "failed"
 
 @dataclass(frozen=True)
 class ToolResult:
     call: ToolCall
     content: str
     is_error: bool = False
+    execution_status: ToolExecutionStatus | None = None
+    mcp_attempted: bool = False
 
     @property
     def call_id(self) -> str:

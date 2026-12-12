@@ -6,8 +6,9 @@ import pytest
 from mcp import ClientSession
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
-from app.agent import AgentOrchestrator, InvestigationRequest, InvestigationStatus
+from app.agent import AgentOrchestrator, InvestigationMetrics, InvestigationRequest, InvestigationStatus
 from app.llm import AssistantMessage, LLMResponse, LLMTimeoutError, ToolCall, ToolResult
+from app.llm.client import ToolExecutionStatus
 from app.mcp_client import MCPClient, ToolExecutor
 
 
@@ -50,6 +51,7 @@ def test_direct_report_with_rag_and_only_permitted_tools(dependencies) -> None:
     assert result.status == InvestigationStatus.COMPLETED
     assert result.iterations == 1
     assert result.report == "Evidence-based report"
+    assert result.metrics == InvestigationMetrics()
     rag.assert_awaited_once_with("Payment confirmations are pending", "payment")
     session.list_tools.assert_awaited_once()
     session.call_tool.assert_not_awaited()
@@ -76,12 +78,23 @@ def test_tool_results_follow_assistant_in_call_order(dependencies, names: tuple[
 
     assert result.status == InvestigationStatus.COMPLETED
     assert result.iterations == 2
+    assert result.metrics == InvestigationMetrics(
+        tool_requests=len(calls), executed=len(calls), mcp_attempts=len(calls)
+    )
     first, second = [entry.args[0] for entry in llm.complete.await_args_list]
     assert len(first.messages) == 1
     assert "Correlation ID:" not in first.messages[0].content
     assert "Service:" not in first.messages[0].content
     assert second.messages[1] is assistant
-    assert second.messages[2:] == tuple(ToolResult(call, "Evidence") for call in calls)
+    assert second.messages[2:] == tuple(
+        ToolResult(
+            call,
+            "Evidence",
+            execution_status=ToolExecutionStatus.EXECUTED,
+            mcp_attempted=True,
+        )
+        for call in calls
+    )
     assert [entry.args for entry in session.call_tool.await_args_list] == [
         (call.name, call.arguments) for call in calls
     ]
@@ -104,6 +117,12 @@ def test_duplicates_are_cached_only_within_each_investigation(dependencies) -> N
         second_result = await agent.investigate(InvestigationRequest("Second incident"))
         assert first_result.report == "First report"
         assert second_result.report == "Second report"
+        assert first_result.metrics == InvestigationMetrics(
+            tool_requests=2, executed=1, cached=1, mcp_attempts=1
+        )
+        assert second_result.metrics == InvestigationMetrics(
+            tool_requests=1, executed=1, mcp_attempts=1
+        )
 
     asyncio.run(run())
     assert session.call_tool.await_count == 2
@@ -129,7 +148,29 @@ def test_rejected_tool_fails_investigation(dependencies) -> None:
     assert result.iterations == 1
     assert result.report is None
     assert result.error == "Unauthorized tool requested: restart_service"
+    assert result.metrics == InvestigationMetrics(tool_requests=1, rejected=1)
     session.call_tool.assert_not_awaited()
+
+
+def test_rejected_tool_counts_remaining_calls_as_skipped(dependencies) -> None:
+    llm, session, _ = dependencies
+    first = ToolCall("search_logs", {})
+    calls = (
+        first,
+        ToolCall("restart_service", {}),
+        ToolCall("get_incident_context", {}),
+        ToolCall("search_logs", {}),
+    )
+    llm.complete.return_value = LLMResponse(AssistantMessage("", calls))
+
+    result = asyncio.run(build_agent(*dependencies).investigate(InvestigationRequest("Delay")))
+
+    assert result.status == InvestigationStatus.FAILED
+    assert result.metrics == InvestigationMetrics(
+        tool_requests=4, executed=1, rejected=1, skipped=2, mcp_attempts=1
+    )
+    llm.complete.assert_awaited_once()
+    session.call_tool.assert_awaited_once_with(first.name, first.arguments)
 
 
 def test_llm_failure_is_explicit(dependencies) -> None:
@@ -142,6 +183,24 @@ def test_llm_failure_is_explicit(dependencies) -> None:
     assert result.iterations == 1
     assert result.report is None
     assert result.error == "LLM request failed: timeout"
+    assert result.metrics == InvestigationMetrics()
+
+
+def test_llm_failure_after_tool_execution_preserves_metrics(dependencies) -> None:
+    llm, session, _ = dependencies
+    call = ToolCall("search_logs", {})
+    llm.complete.side_effect = [
+        LLMResponse(AssistantMessage("", (call,))),
+        LLMTimeoutError("timeout"),
+    ]
+
+    result = asyncio.run(build_agent(*dependencies).investigate(InvestigationRequest("Delay")))
+
+    assert result.status == InvestigationStatus.FAILED
+    assert result.iterations == 2
+    assert result.error == "LLM request failed: timeout"
+    assert result.metrics == InvestigationMetrics(tool_requests=1, executed=1, mcp_attempts=1)
+    session.call_tool.assert_awaited_once_with(call.name, call.arguments)
 
 
 @pytest.mark.parametrize(
@@ -159,6 +218,7 @@ def test_setup_failures_do_not_start_llm(dependencies, stage: str, message: str)
     assert result.iterations == 0
     assert result.report is None
     assert result.error == f"{message}: unavailable"
+    assert result.metrics == InvestigationMetrics()
     llm.complete.assert_not_awaited()
 
 
@@ -178,6 +238,44 @@ def test_failed_tool_is_returned_to_llm_but_investigation_cannot_succeed(depende
     error_result = llm.complete.await_args.args[0].messages[-1]
     assert error_result.call_id == call.call_id
     assert error_result.is_error
+    assert result.metrics == InvestigationMetrics(tool_requests=1, failed=1, mcp_attempts=1)
+    session.call_tool.assert_awaited_once_with(call.name, call.arguments)
+
+
+def test_invalid_tool_does_not_count_as_mcp_attempt(dependencies) -> None:
+    llm, session, _ = dependencies
+    tool = session.list_tools.return_value.tools[0]
+    tool.inputSchema = {"type": "object", "required": ["query"]}
+    llm.complete.side_effect = [
+        LLMResponse(AssistantMessage("", (ToolCall(tool.name, {}),))),
+        LLMResponse(AssistantMessage("Report")),
+    ]
+
+    result = asyncio.run(build_agent(*dependencies).investigate(InvestigationRequest("Delay")))
+
+    assert result.status == InvestigationStatus.FAILED
+    assert result.metrics == InvestigationMetrics(tool_requests=1, invalid=1)
+    session.call_tool.assert_not_awaited()
+
+
+def test_mcp_attempt_counts_even_when_client_fails_before_session(
+    dependencies, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm, session, _ = dependencies
+    call_tool = AsyncMock(side_effect=RuntimeError("Disconnected"))
+    monkeypatch.setattr(MCPClient, "call_tool", call_tool)
+    call = ToolCall("search_logs", {})
+    llm.complete.side_effect = [
+        LLMResponse(AssistantMessage("", (call,))),
+        LLMResponse(AssistantMessage("Report")),
+    ]
+
+    result = asyncio.run(build_agent(*dependencies).investigate(InvestigationRequest("Delay")))
+
+    assert result.status == InvestigationStatus.FAILED
+    assert result.metrics == InvestigationMetrics(tool_requests=1, failed=1, mcp_attempts=1)
+    call_tool.assert_awaited_once_with(call)
+    session.call_tool.assert_not_awaited()
 
 
 def test_iteration_limit_is_explicit(dependencies) -> None:
@@ -194,4 +292,5 @@ def test_iteration_limit_is_explicit(dependencies) -> None:
     assert result.status == InvestigationStatus.ITERATION_LIMIT
     assert result.iterations == 2
     assert result.report is None
+    assert result.metrics == InvestigationMetrics(tool_requests=2, executed=2, mcp_attempts=2)
     assert llm.complete.await_count == session.call_tool.await_count == 2

@@ -7,6 +7,7 @@ from mcp import ClientSession
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from app.llm import ToolCall
+from app.llm.client import ToolExecutionStatus
 from app.mcp_client import MCPClient, ToolExecutor, ToolRejectedError
 from app.mcp_client import client as client_module
 
@@ -64,10 +65,15 @@ def test_duplicate_uses_cache_and_current_call_id(session: AsyncMock) -> None:
         first = ToolCall("get_incident_context", {"correlation_id": "tx", "service": "payment"})
         second = ToolCall("get_incident_context", {"service": "payment", "correlation_id": "tx"})
 
-        assert (await executor.execute(first)).call is first
+        executed = await executor.execute(first)
+        assert executed.call is first
+        assert executed.execution_status is ToolExecutionStatus.EXECUTED
+        assert executed.is_error is False
         cached = await executor.execute(second)
         assert cached.call_id == second.call_id != first.call_id
         assert cached.content == "Incident details"
+        assert cached.execution_status is ToolExecutionStatus.CACHED
+        assert cached.is_error is False
         session.call_tool.assert_awaited_once_with(first.name, first.arguments)
 
     asyncio.run(run())
@@ -77,9 +83,11 @@ def test_same_correlation_id_with_different_arguments_is_executed(session: Async
     async def run() -> None:
         executor = await make_executor(session)
         for service in ("payment", "checkout"):
-            await executor.execute(
+            result = await executor.execute(
                 ToolCall("get_incident_context", {"correlation_id": "tx", "service": service})
             )
+            assert result.execution_status is ToolExecutionStatus.EXECUTED
+            assert result.is_error is False
 
     asyncio.run(run())
     assert session.call_tool.await_count == 2
@@ -90,7 +98,10 @@ def test_cache_isolation_between_investigations(session: AsyncMock) -> None:
         call = ToolCall("get_incident_context", {"correlation_id": "tx"})
         for _ in range(2):
             executor = await make_executor(session)
-            assert (await executor.execute(call)).content == "Incident details"
+            result = await executor.execute(call)
+            assert result.content == "Incident details"
+            assert result.execution_status is ToolExecutionStatus.EXECUTED
+            assert result.is_error is False
 
     asyncio.run(run())
     assert session.call_tool.await_count == 2
@@ -127,6 +138,47 @@ def test_invalid_arguments_never_reach_mcp(session: AsyncMock, arguments: dict) 
         result = await executor.execute(call)
         assert result.call is call
         assert result.content.startswith("Invalid arguments")
+        assert result.execution_status is ToolExecutionStatus.INVALID
+        assert result.is_error is True
+
+    asyncio.run(run())
+    session.call_tool.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param({"type": "invalid"}, id="malformed-schema"),
+        pytest.param({"$ref": "#/$defs/missing"}, id="unresolvable-reference"),
+    ],
+)
+def test_invalid_schema_never_reaches_mcp(session: AsyncMock, schema: dict) -> None:
+    session.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="get_incident_context", inputSchema=schema)]
+    )
+
+    async def run() -> None:
+        executor = await make_executor(session)
+        result = await executor.execute(ToolCall("get_incident_context", {}))
+        assert result.content.startswith("Invalid input schema")
+        assert result.execution_status is ToolExecutionStatus.INVALID
+        assert result.is_error is True
+
+    asyncio.run(run())
+    session.call_tool.assert_not_awaited()
+
+
+def test_invalid_json_never_reaches_mcp(session: AsyncMock) -> None:
+    session.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="get_incident_context", inputSchema={"type": "object"})]
+    )
+
+    async def run() -> None:
+        executor = await make_executor(session)
+        result = await executor.execute(ToolCall("get_incident_context", {"value": float("nan")}))
+        assert result.content.startswith("Invalid JSON arguments")
+        assert result.execution_status is ToolExecutionStatus.INVALID
+        assert result.is_error is True
 
     asyncio.run(run())
     session.call_tool.assert_not_awaited()
@@ -150,7 +202,12 @@ def test_transport_and_tool_failures_are_retried(
         result = await executor.execute(call)
         assert result.call is call
         assert "failed" in result.content or "returned an error" in result.content
-        assert (await executor.execute(call)).content == "Incident details"
+        assert result.execution_status is ToolExecutionStatus.FAILED
+        assert result.is_error is True
+        retried = await executor.execute(call)
+        assert retried.content == "Incident details"
+        assert retried.execution_status is ToolExecutionStatus.EXECUTED
+        assert retried.is_error is False
 
     asyncio.run(run())
     assert session.call_tool.await_count == 2
@@ -168,7 +225,10 @@ def test_filter_domain_errors_are_not_cached(session: AsyncMock) -> None:
         executor = await make_executor(session)
         call = ToolCall("search_logs_by_filters", {})
         for _ in range(2):
-            assert (await executor.execute(call)).content == "Error: invalid time range"
+            result = await executor.execute(call)
+            assert result.content == "Error: invalid time range"
+            assert result.execution_status is ToolExecutionStatus.FAILED
+            assert result.is_error is True
 
     asyncio.run(run())
     assert session.call_tool.await_count == 2
