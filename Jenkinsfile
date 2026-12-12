@@ -60,7 +60,25 @@ pipeline {
                         image="ghcr.io/vitaliy2507/ai-sre-assistant:$commit_sha"
 
                         DOCKER_CONFIG=''
-                        trap 'if [ -n "$DOCKER_CONFIG" ]; then rm -f -- "$DOCKER_CONFIG/config.json"; rmdir -- "$DOCKER_CONFIG"; fi' EXIT
+                        cleanup_docker_config() {
+                            build_status=$?
+                            case "$DOCKER_CONFIG" in
+                                '') ;;
+                                /tmp/ai-sre-ghcr.*/*)
+                                    printf '%s\\n' 'Refusing to clean up an unexpected DOCKER_CONFIG path' >&2
+                                    ;;
+                                /tmp/ai-sre-ghcr.?*)
+                                    if ! rm -rf -- "$DOCKER_CONFIG"; then
+                                        printf '%s\\n' 'Failed to remove the temporary DOCKER_CONFIG directory' >&2
+                                    fi
+                                    ;;
+                                *)
+                                    printf '%s\\n' 'Refusing to clean up an unexpected DOCKER_CONFIG path' >&2
+                                    ;;
+                            esac
+                            exit "$build_status"
+                        }
+                        trap cleanup_docker_config EXIT
                         trap 'exit 129' HUP
                         trap 'exit 130' INT
                         trap 'exit 143' TERM
