@@ -30,21 +30,62 @@ pipeline {
             }
         }
 
-        stage('Build image') {
+        stage('Build and publish image') {
+            when {
+                allOf {
+                    expression { env.GIT_BRANCH == 'origin/main' }
+                    not { changeRequest() }
+                    not { buildingTag() }
+                }
+            }
             steps {
-                sh '''
-                    buildctl \
-                        --addr tcp://buildkit:1234 \
-                        build \
-                        --frontend dockerfile.v0 \
-                        --local context=. \
-                        --local dockerfile=. \
-                        --opt platform=linux/arm64 \
-                        --output type=oci,dest=ai-sre-assistant.tar
-                '''
+                withCredentials([usernamePassword(
+                    credentialsId: 'ghcr-credentials',
+                    usernameVariable: 'GHCR_USERNAME',
+                    passwordVariable: 'GHCR_TOKEN'
+                )]) {
+                    sh '''
+                        set +x
+                        set -eu
+                        umask 077
 
-                archiveArtifacts artifacts: 'ai-sre-assistant.tar',
-                                fingerprint: true
+                        commit_sha=$(git rev-parse --verify HEAD)
+                        image="ghcr.io/vitaliy2507/ai-sre-assistant:$commit_sha"
+
+                        DOCKER_CONFIG=''
+                        trap 'if [ -n "$DOCKER_CONFIG" ]; then rm -f -- "$DOCKER_CONFIG/config.json"; rmdir -- "$DOCKER_CONFIG"; fi' EXIT
+                        trap 'exit 129' HUP
+                        trap 'exit 130' INT
+                        trap 'exit 143' TERM
+                        DOCKER_CONFIG=$(mktemp -d /tmp/ai-sre-ghcr.XXXXXXXXXX)
+                        export DOCKER_CONFIG
+
+                        python3 - <<'PY'
+import base64
+import json
+import os
+from pathlib import Path
+
+credentials = f"{os.environ['GHCR_USERNAME']}:{os.environ['GHCR_TOKEN']}"
+auth = base64.b64encode(credentials.encode("utf-8")).decode("ascii")
+config = Path(os.environ["DOCKER_CONFIG"]) / "config.json"
+with config.open("x", encoding="utf-8") as file:
+    json.dump({"auths": {"ghcr.io": {"auth": auth}}}, file)
+PY
+                        unset GHCR_USERNAME GHCR_TOKEN
+
+                        buildctl \\
+                            --addr tcp://buildkit:1234 \\
+                            build \\
+                            --frontend dockerfile.v0 \\
+                            --local context=. \\
+                            --local dockerfile=. \\
+                            --opt platform=linux/arm64 \\
+                            --output "type=image,name=$image,push=true"
+
+                        printf 'Published image %s\\n' "$image"
+                    '''
+                }
             }
         }
     }
