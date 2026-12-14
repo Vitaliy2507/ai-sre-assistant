@@ -15,13 +15,17 @@ class AgentOrchestrator:
         tool_executor_factory: Callable[[], Awaitable[ToolExecutor]],
         rag_context_provider: Callable[[str, str | None], Awaitable[str]],
         max_iterations: int,
+        max_tool_calls: int = 10,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive")
+        if max_tool_calls < 1:
+            raise ValueError("max_tool_calls must be positive")
         self._llm_client = llm_client
         self._new_tool_executor = tool_executor_factory
         self._rag_context_provider = rag_context_provider
         self._max_iterations = max_iterations
+        self._max_tool_calls = max_tool_calls
 
     async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
         try:
@@ -70,14 +74,27 @@ class AgentOrchestrator:
                     InvestigationStatus.COMPLETED, iteration, report=assistant.content, metrics=metrics
                 )
 
+            batch_size = len(assistant.tool_calls)
+            metrics.tool_requests += batch_size
+            if metrics.tool_requests > self._max_tool_calls:
+                metrics.skipped += batch_size
+                return InvestigationResult(
+                    InvestigationStatus.FAILED,
+                    iteration,
+                    error=(
+                        f"Tool call budget exceeded: {metrics.tool_requests} requested, "
+                        f"limit {self._max_tool_calls}"
+                    ),
+                    metrics=metrics,
+                )
+
             messages.append(assistant)
-            metrics.tool_requests += len(assistant.tool_calls)
             for position, call in enumerate(assistant.tool_calls, start=1):
                 try:
                     result = await executor.execute(call)
                 except ToolRejectedError as error:
                     metrics.rejected += 1
-                    metrics.skipped += len(assistant.tool_calls) - position
+                    metrics.skipped += batch_size - position
                     return InvestigationResult(
                         InvestigationStatus.FAILED, iteration, error=str(error), metrics=metrics
                     )

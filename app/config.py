@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     embedding_request_timeout: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
     max_agent_iterations: int = Field(default=5, gt=0)
+    max_agent_tool_calls: int = Field(default=10, gt=0)
     rag_top_k: int = Field(default=3, gt=0)
     rag_min_similarity_score: float = Field(default=0.65, ge=-1, le=1, allow_inf_nan=False)
 

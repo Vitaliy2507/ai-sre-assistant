@@ -69,6 +69,7 @@ async def open_orchestrator() -> AsyncIterator[AgentOrchestrator]:
                         tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
                         rag_context_provider=build_runbook_context,
                         max_iterations=settings.max_agent_iterations,
+                        max_tool_calls=settings.max_agent_tool_calls,
                     )
                 finally:
                     cleanup.shield = True

@@ -24,6 +24,7 @@ def test_defaults_without_dotenv() -> None:
     assert settings.embedding_model == "nomic-embed-text"
     assert settings.embedding_request_timeout == 30.0
     assert settings.max_agent_iterations == 5
+    assert settings.max_agent_tool_calls == 10
     assert settings.rag_top_k == 3
     assert settings.rag_min_similarity_score == 0.65
 
@@ -37,6 +38,7 @@ def test_environment_overrides_all_defaults(monkeypatch: pytest.MonkeyPatch) -> 
         "EMBEDDING_MODEL": "embedding-model",
         "EMBEDDING_REQUEST_TIMEOUT": "15",
         "MAX_AGENT_ITERATIONS": "7",
+        "MAX_AGENT_TOOL_CALLS": "8",
         "RAG_TOP_K": "4",
         "RAG_MIN_SIMILARITY_SCORE": "0.8",
     }
@@ -52,6 +54,7 @@ def test_environment_overrides_all_defaults(monkeypatch: pytest.MonkeyPatch) -> 
     assert settings.embedding_model == "embedding-model"
     assert settings.embedding_request_timeout == 15
     assert settings.max_agent_iterations == 7
+    assert settings.max_agent_tool_calls == 8
     assert settings.rag_top_k == 4
     assert settings.rag_min_similarity_score == 0.8
 
@@ -82,6 +85,9 @@ def test_dotenv_and_environment_precedence(
         ("llm_request_timeout", "inf"),
         ("embedding_request_timeout", "0"),
         ("max_agent_iterations", "-1"),
+        ("max_agent_tool_calls", "0"),
+        ("max_agent_tool_calls", "-1"),
+        ("max_agent_tool_calls", "1.5"),
         ("rag_top_k", "1.5"),
         ("rag_min_similarity_score", "1.01"),
         ("rag_min_similarity_score", "-1.01"),
