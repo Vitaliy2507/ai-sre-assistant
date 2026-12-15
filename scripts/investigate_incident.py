@@ -32,6 +32,9 @@ async def main() -> int:
         print("\nFinal LLM analysis:")
         print(result.report)
         return 0
+    if result.status == InvestigationStatus.PARTIAL:
+        print(result.report)
+        return 1
     if result.status == InvestigationStatus.ITERATION_LIMIT:
         print("\nMaximum agent iterations reached.")
     if result.error:

@@ -41,7 +41,7 @@ class IncidentAnalysisResponse(BaseModel):
     severity: str
     status: InvestigationStatus
     iterations: int = Field(ge=0)
-    report: str | None = Field(description="Final report when the investigation completes.")
+    report: str | None = Field(description="Report for completed and partial investigations.")
 
 
 def analyze_incident(incident: Incident):
@@ -98,9 +98,9 @@ def create_incident(incident: Incident):
 @app.post(
     "/incident/analyze",
     description=(
-        "Run the investigation within the HTTP request. The final report is "
-        "returned as report instead of analysis. Failed and incomplete responses "
-        "use the same schema with a null report."
+        "Run the investigation within the HTTP request. HTTP 200 includes a report "
+        "with status completed or partial. Failed investigations and iteration limit "
+        "responses use the same schema with a null report."
     ),
     responses={
         500: {"model": IncidentAnalysisResponse, "description": "Internal investigation error"},
@@ -144,7 +144,8 @@ async def analyze_incident_with_ai(
         iterations=result.iterations if result is not None else 0,
         report=(
             result.report
-            if result is not None and status == InvestigationStatus.COMPLETED
+            if result is not None
+            and status in (InvestigationStatus.COMPLETED, InvestigationStatus.PARTIAL)
             else None
         ),
     )

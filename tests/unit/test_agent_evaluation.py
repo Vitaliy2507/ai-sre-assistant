@@ -62,6 +62,18 @@ def test_report_is_optional_when_the_case_does_not_require_it(criteria, complete
     assert all(check.passed for check in checks)
 
 
+def test_partial_report_does_not_pass_completed_criteria(criteria, completed) -> None:
+    partial = replace(
+        completed, status=InvestigationStatus.PARTIAL, error="Tool call budget exceeded"
+    )
+
+    assert availability_error(partial) is None
+    checks = evaluate_result(partial, criteria)
+    assert [(check.name, check.actual) for check in checks if not check.passed] == [
+        ("status", "partial")
+    ]
+
+
 @pytest.mark.parametrize(
     ("error", "category"),
     [

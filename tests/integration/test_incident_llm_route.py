@@ -55,6 +55,24 @@ def test_success_and_request_mapping(investigate: AsyncMock, extra: dict) -> Non
     )
 
 
+def test_partial_investigation_returns_report_without_internal_error(investigate: AsyncMock) -> None:
+    investigate.return_value = InvestigationResult(
+        InvestigationStatus.PARTIAL, 3, "Partial investigation", error="private details"
+    )
+
+    with TestClient(main.app) as client:
+        response = client.post("/incident/analyze", json=INCIDENT)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "service": "payment",
+        "severity": "warning",
+        "status": "partial",
+        "iterations": 3,
+        "report": "Partial investigation",
+    }
+
+
 @pytest.mark.parametrize(
     ("status", "code"),
     [(InvestigationStatus.FAILED, 502), (InvestigationStatus.ITERATION_LIMIT, 504)],

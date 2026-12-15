@@ -5,7 +5,7 @@ from app.llm.client import ToolExecutionStatus
 from app.mcp_client import ToolExecutor, ToolRejectedError
 
 from .models import InvestigationMetrics, InvestigationRequest, InvestigationResult, InvestigationStatus
-from .prompts import SYSTEM_PROMPT, investigation_prompt
+from .prompts import BUDGET_FINALIZATION_INSTRUCTIONS, SYSTEM_PROMPT, investigation_prompt
 
 
 class AgentOrchestrator:
@@ -78,13 +78,16 @@ class AgentOrchestrator:
             metrics.tool_requests += batch_size
             if metrics.tool_requests > self._max_tool_calls:
                 metrics.skipped += batch_size
+                reason = (
+                    f"Tool call budget exceeded: {metrics.tool_requests} requested, "
+                    f"limit {self._max_tool_calls}"
+                )
+                if metrics.executed and iteration < self._max_iterations:
+                    return await self._finalize_partial(messages, iteration + 1, metrics, reason)
                 return InvestigationResult(
                     InvestigationStatus.FAILED,
                     iteration,
-                    error=(
-                        f"Tool call budget exceeded: {metrics.tool_requests} requested, "
-                        f"limit {self._max_tool_calls}"
-                    ),
+                    error=reason,
                     metrics=metrics,
                 )
 
@@ -117,4 +120,37 @@ class AgentOrchestrator:
             self._max_iterations,
             error=tool_failure,
             metrics=metrics,
+        )
+
+    async def _finalize_partial(
+        self, messages: list[Message], iteration: int, metrics: InvestigationMetrics, reason: str
+    ) -> InvestigationResult:
+        try:
+            response = await self._llm_client.complete(
+                LLMRequest(tuple(messages), SYSTEM_PROMPT + BUDGET_FINALIZATION_INSTRUCTIONS, tools=())
+            )
+        except LLMError as error:
+            return InvestigationResult(
+                InvestigationStatus.FAILED, iteration, error=f"LLM request failed: {error}",
+                metrics=metrics,
+            )
+
+        assistant = response.message
+        if assistant.tool_calls:
+            metrics.tool_requests += len(assistant.tool_calls)
+            metrics.skipped += len(assistant.tool_calls)
+            error = "LLM requested tools during partial report finalization"
+        elif not assistant.content.strip():
+            error = "LLM returned an empty partial investigation report"
+        else:
+            return InvestigationResult(
+                InvestigationStatus.PARTIAL,
+                iteration,
+                report=f"Partial investigation: {reason}.\n\n{assistant.content}",
+                error=reason,
+                metrics=metrics,
+            )
+
+        return InvestigationResult(
+            InvestigationStatus.FAILED, iteration, error=error, metrics=metrics
         )

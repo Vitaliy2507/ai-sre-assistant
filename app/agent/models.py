@@ -4,6 +4,7 @@ from enum import StrEnum
 
 class InvestigationStatus(StrEnum):
     COMPLETED = "completed"
+    PARTIAL = "partial"
     ITERATION_LIMIT = "iteration_limit"
     FAILED = "failed"
 
