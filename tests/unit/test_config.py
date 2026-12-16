@@ -102,3 +102,11 @@ def test_invalid_environment_value(
         Settings()
 
     assert error.value.errors()[0]["loc"] == (field,)
+
+
+def test_invalid_provider_url_does_not_expose_credentials_in_error_text() -> None:
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=None, llm_base_url="https://u:pw-test@e.io?x=1")
+
+    assert "Base URL must not contain a query or fragment" in str(error.value)
+    assert "pw-test" not in str(error.value)

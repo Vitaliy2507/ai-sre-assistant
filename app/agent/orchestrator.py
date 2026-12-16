@@ -1,6 +1,6 @@
 from collections.abc import Awaitable, Callable
 
-from app.llm import LLMClient, LLMError, LLMRequest, Message, TextMessage
+from app.llm import DataSanitizer, LLMClient, LLMError, LLMRequest, Message, TextMessage
 from app.llm.client import ToolExecutionStatus
 from app.mcp_client import ToolExecutor, ToolRejectedError
 
@@ -26,6 +26,7 @@ class AgentOrchestrator:
         self._rag_context_provider = rag_context_provider
         self._max_iterations = max_iterations
         self._max_tool_calls = max_tool_calls
+        self._sanitizer = DataSanitizer()
 
     async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
         try:
@@ -70,8 +71,8 @@ class AgentOrchestrator:
                         error=tool_failure or "LLM returned an empty investigation report",
                         metrics=metrics,
                     )
-                return InvestigationResult(
-                    InvestigationStatus.COMPLETED, iteration, report=assistant.content, metrics=metrics
+                return self._report_result(
+                    InvestigationStatus.COMPLETED, iteration, assistant.content, metrics
                 )
 
             batch_size = len(assistant.tool_calls)
@@ -143,14 +144,29 @@ class AgentOrchestrator:
         elif not assistant.content.strip():
             error = "LLM returned an empty partial investigation report"
         else:
-            return InvestigationResult(
-                InvestigationStatus.PARTIAL,
-                iteration,
-                report=f"Partial investigation: {reason}.\n\n{assistant.content}",
-                error=reason,
-                metrics=metrics,
+            return self._report_result(
+                InvestigationStatus.PARTIAL, iteration, assistant.content, metrics, reason
             )
 
         return InvestigationResult(
             InvestigationStatus.FAILED, iteration, error=error, metrics=metrics
         )
+
+    def _report_result(
+        self,
+        status: InvestigationStatus,
+        iteration: int,
+        content: str,
+        metrics: InvestigationMetrics,
+        partial_reason: str | None = None,
+    ) -> InvestigationResult:
+        try:
+            report = self._sanitizer.sanitize_text(content)
+        except Exception:
+            return InvestigationResult(
+                InvestigationStatus.FAILED, iteration,
+                error="Investigation report sanitization failed", metrics=metrics,
+            )
+        if partial_reason is not None:
+            report = f"Partial investigation: {partial_reason}.\n\n{report}"
+        return InvestigationResult(status, iteration, report, error=partial_reason, metrics=metrics)

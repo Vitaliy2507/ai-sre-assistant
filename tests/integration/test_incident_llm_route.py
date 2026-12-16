@@ -216,13 +216,13 @@ def test_resources_close_when_request_is_cancelled(resources) -> None:
     assert events == RESOURCE_EVENTS
 
 
-def test_setup_exception_is_sanitized_and_resources_close(resources, monkeypatch) -> None:
+def test_setup_exception_is_sanitized_and_resources_close(resources, monkeypatch, caplog) -> None:
     events, _, _ = resources
 
     def broken_client(*args):
         raise RuntimeError("private internal details")
 
-    monkeypatch.setattr(main, "OllamaClient", broken_client)
+    monkeypatch.setattr(main, "create_llm_client", broken_client)
     with TestClient(main.app) as client:
         response = client.post("/incident/analyze", json=INCIDENT)
 
@@ -232,6 +232,7 @@ def test_setup_exception_is_sanitized_and_resources_close(resources, monkeypatch
         "report": None,
     }
     assert events == RESOURCE_EVENTS
+    assert "private internal details" not in caplog.text
 
 
 def test_investigations_have_separate_history_and_tool_caches(resources) -> None:
@@ -283,3 +284,57 @@ def test_sanitization_failure_does_not_send_an_llm_request(resources, monkeypatc
     handler.assert_not_awaited()
     assert calls == []
     assert events == RESOURCE_EVENTS
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_report_sanitization_on_public_route(resources, monkeypatch, partial, collision) -> None:
+    _, calls, handler = resources
+    monkeypatch.setattr(main, "Settings", lambda: Settings(
+        _env_file=None, max_agent_iterations=3, max_agent_tool_calls=1
+    ))
+    report = (
+        '{"sre@example.org": "timeout", "ops@example.org": "retry"}'
+        if collision else "Timeout tx-123 password=example;value owner=sre@example.org"
+    )
+    arguments = {"correlation_id": "tx-123", "filter": {"password": "keep;for;mcp"}}
+    diagnostic = {
+        "role": "assistant", "content": "",
+        "tool_calls": [{"function": {"name": "search_logs", "arguments": arguments}}],
+    }
+
+    async def complete(request):
+        payload = json.loads(request.content)
+        turn = handler.await_count
+        if turn == 1 or (turn == 2 and partial):
+            message = diagnostic
+        else:
+            if partial:
+                assert "tools" not in payload
+            assert payload["messages"][-2]["tool_calls"][0]["function"]["arguments"] == {
+                "correlation_id": "tx-123", "filter": {"password": "[REDACTED]"}
+            }
+            message = {"role": "assistant", "content": report}
+        return httpx.Response(200, json={"message": message})
+
+    handler.side_effect = complete
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/incident/analyze", json=INCIDENT | {"description": "Timeout Bearer sample-token"}
+        )
+
+    first_request = json.loads(handler.await_args_list[0].args[0].content)
+    assert "Bearer [REDACTED]" in first_request["messages"][-1]["content"]
+    assert calls == [("search_logs", arguments)]
+    assert response.json()["iterations"] == (3 if partial else 2)
+    if collision:
+        assert response.status_code == 502
+        assert response.json()["status"] == "failed"
+        assert response.json()["report"] is None
+    else:
+        assert response.status_code == 200
+        assert response.json()["status"] == ("partial" if partial else "completed")
+        expected = "Timeout tx-123 password=[REDACTED] owner=[EMAIL]"
+        if partial:
+            expected = f"Partial investigation: Tool call budget exceeded: 2 requested, limit 1.\n\n{expected}"
+        assert response.json()["report"] == expected

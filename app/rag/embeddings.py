@@ -1,7 +1,36 @@
+from typing import Protocol
+
 import httpx
 from anyio import CancelScope
+from httpx import HTTPError
 
 from app.config import Settings
+from app.llm import DataSanitizer
+from app.provider_http import split_url_auth
+
+
+class EmbeddingProvider(Protocol):
+    async def embed(self, text: str) -> list[float]: ...
+
+
+class SanitizingEmbeddingClient:
+    def __init__(
+        self, client: EmbeddingProvider, sanitizer: DataSanitizer | None = None
+    ) -> None:
+        self._client = client
+        self._sanitizer = sanitizer if sanitizer is not None else DataSanitizer()
+
+    async def embed(
+        self, text: str, *, prefix: str = "", title: str | None = None
+    ) -> list[float]:
+        try:
+            sanitized = self._sanitizer.sanitize_text(text)
+            if title is not None:
+                sanitized = f"{self._sanitizer.sanitize_text(title)}\n{sanitized}"
+            sanitized = self._sanitizer.sanitize_text(prefix) + sanitized
+        except Exception:
+            raise ValueError("Embedding input sanitization failed") from None
+        return await self._client.embed(sanitized)
 
 
 class EmbeddingClient:
@@ -23,6 +52,7 @@ class EmbeddingClient:
         self.base_url = (base_url or str(settings.embedding_base_url)).rstrip("/")
         self.model = model or settings.embedding_model
         self.request_timeout = settings.embedding_request_timeout
+        self._url, self._auth = split_url_auth(f"{self.base_url}/api/embed")
 
     async def embed(self, text: str) -> list[float]:
         if not text.strip():
@@ -31,14 +61,18 @@ class EmbeddingClient:
         with CancelScope() as cleanup:
             async with httpx.AsyncClient(timeout=self.request_timeout) as client:
                 try:
+                    auth = {"auth": self._auth} if self._auth is not None else {}
                     response = await client.post(
-                        f"{self.base_url}/api/embed",
+                        self._url,
                         json={
                             "model": self.model,
                             "input": text,
                         },
+                        **auth,
                     )
                     response.raise_for_status()
                     return response.json()["embeddings"][0]
+                except HTTPError:
+                    raise ValueError("Embedding provider request failed") from None
                 finally:
                     cleanup.shield = True

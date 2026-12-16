@@ -2,6 +2,7 @@ import asyncio
 import json
 from pathlib import Path
 
+from app.llm import DataSanitizer
 from app.rag.retriever import RunbookRetriever
 
 
@@ -14,6 +15,7 @@ async def main():
     )
 
     retriever = RunbookRetriever()
+    sanitizer = DataSanitizer()
 
     total_tp = 0
     total_fp = 0
@@ -38,7 +40,7 @@ async def main():
         total_fp += fp
         total_fn += fn
 
-        print(f"\nQuery: {case['query']}")
+        print(f"\nQuery: {sanitizer.sanitize_text(case['query'])}")
         print(f"Expected: {sorted(expected)}")
         print(f"Actual:   {sorted(actual)}")
         print(f"TP: {tp} | FP: {fp} | FN: {fn}")

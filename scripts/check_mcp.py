@@ -1,15 +1,16 @@
 import asyncio
 
-from app.llm import ToolCall
+from app.llm import DataSanitizer, ToolCall
 from app.mcp_client import MCPClient, ToolExecutor
 
 
 async def main() -> int:
+    sanitizer = DataSanitizer()
     async with MCPClient.connect() as client:
         executor = await ToolExecutor.discover(client)
         print("Available diagnostic tools:")
         for tool in executor.tools:
-            print(f"- {tool.name}: {tool.description}")
+            print(f"- {tool.name}: {sanitizer.sanitize_text(tool.description)}")
 
         logs = await executor.execute(
             ToolCall(
@@ -27,9 +28,9 @@ async def main() -> int:
         )
 
     print("\nSearch result:")
-    print(logs.content)
+    print(sanitizer.sanitize_text(logs.content))
     print("\nIncident context:")
-    print(context.content)
+    print(sanitizer.sanitize_text(context.content))
     return int(logs.is_error or context.is_error)
 
 

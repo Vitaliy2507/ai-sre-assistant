@@ -238,3 +238,19 @@ def test_configuration_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         return httpx.Response(200, json={"message": {"role": "assistant", "content": "OK"}})
 
     assert complete(handler, settings=Settings(_env_file=None)).message.content == "OK"
+
+
+def test_provider_url_credentials_are_sent_as_auth_and_excluded_from_logs(caplog) -> None:
+    settings = Settings(
+        _env_file=None, llm_base_url="https://test-user:test-password@llm.example.com"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == "https://llm.example.com/api/chat"
+        assert request.headers["Authorization"].startswith("Basic ")
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": "OK"}})
+
+    with caplog.at_level("INFO", logger="httpx"):
+        assert complete(handler, settings=settings).message.content == "OK"
+    assert "test-user" not in caplog.text
+    assert "test-password" not in caplog.text

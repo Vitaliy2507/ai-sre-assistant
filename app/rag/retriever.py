@@ -2,7 +2,7 @@ import math
 from dataclasses import dataclass
 
 from app.config import Settings
-from app.rag.embeddings import EmbeddingClient
+from app.model_clients import create_embedding_client
 from app.rag.loader import Runbook, load_runbooks
 
 
@@ -34,7 +34,7 @@ def cosine_similarity(
 class RunbookRetriever:
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings if settings is not None else Settings()
-        self.embedding_client = EmbeddingClient(settings=self.settings)
+        self.embedding_client = create_embedding_client(self.settings)
 
     async def search(
         self,
@@ -58,14 +58,14 @@ class RunbookRetriever:
             return []
 
         query_vector = await self.embedding_client.embed(
-            f"search_query: {query}"
+            query, prefix="search_query: "
         )
 
         results = []
 
         for rb in runbooks:
             document_vector = await self.embedding_client.embed(
-                f"search_document: {rb.title}\n{rb.content}"
+                rb.content, prefix="search_document: ", title=rb.title
             )
 
             score = cosine_similarity(

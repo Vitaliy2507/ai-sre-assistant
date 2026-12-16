@@ -4,6 +4,7 @@ from copy import deepcopy
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import JsonValue
 
 from app.llm import (
     AssistantMessage,
@@ -30,6 +31,12 @@ from app.llm import (
         ("api key = example-key", "api key = [REDACTED]"),
         ("accessToken=example-access", "accessToken=[REDACTED]"),
         ("refresh_token: Bearer example-refresh", "refresh_token: [REDACTED]"),
+        ("password=ab;cd,ef![]{}=xyz next=timeout", "password=[REDACTED] next=timeout"),
+        ('password="ab;cd,ef![]{}=xyz" next=timeout', 'password="[REDACTED]" next=timeout'),
+        ("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.example_sig. Timeout",
+         "JWT [REDACTED]. Timeout"),
+        ("Encrypted JWT eyJhbGciOiJkaXIifQ..sample_iv.ciphertext.example_tag",
+         "Encrypted JWT [REDACTED]"),
         ("Contact sre+alerts@example.org.", "Contact [EMAIL]."),
         ("owner=sre@example.org service=payment", "owner=[EMAIL] service=payment"),
         ("2026-12-16T12:03:00Z payment-service tx-123 timeout",
@@ -70,9 +77,58 @@ def test_json_context_preserves_multiline_text_and_escaped_values() -> None:
     assert sanitizer.sanitize_text(sanitized) == sanitized
 
 
-def test_overwritten_json_key_cannot_leave_a_secret_in_raw_text() -> None:
+@pytest.mark.parametrize(
+    "scheme", ["postgresql", "postgres", "mysql", "mongodb", "mongodb+srv", "redis", "rediss",
+               "http", "https"],
+)
+def test_connection_url_credentials_are_redacted(scheme: str) -> None:
+    sanitizer = DataSanitizer()
+    text = f"Timeout connecting to {scheme}://user%40example.org:p%40ss;word@db.example.org:123/db"
+    expected = f"Timeout connecting to {scheme}://[REDACTED]@db.example.org:123/db"
+    assert sanitizer.sanitize_text(text) == expected
+    assert sanitizer.sanitize_text(expected) == expected
+
+
+def test_duplicate_json_keys_fail_closed() -> None:
     text = '{"password": "discarded-secret", "password": null}'
-    assert DataSanitizer().sanitize_text(text) == '{"password": null}'
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        DataSanitizer().sanitize_text(text)
+
+
+def test_dynamic_json_keys_are_redacted_without_mutating_data() -> None:
+    original: dict[str, JsonValue] = {
+        "filters": {
+            "sre@example.org": {"password": "example-password", "timeout": 30},
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.example_sig": "error",
+        }
+    }
+    snapshot = deepcopy(original)
+    expected: dict[str, JsonValue] = {
+        "filters": {"[EMAIL]": {"password": "[REDACTED]", "timeout": 30}, "[REDACTED]": "error"}
+    }
+    sanitizer = DataSanitizer()
+
+    assert sanitizer.sanitize_arguments(original) == expected
+    assert sanitizer.sanitize_arguments(expected) == expected
+    assert json.loads(sanitizer.sanitize_text(json.dumps(original))) == expected
+    assert original == snapshot
+
+
+@pytest.mark.parametrize("second_key", ["ops@example.org", "[EMAIL]"])
+def test_sanitized_json_key_collisions_fail_closed(second_key: str) -> None:
+    sanitizer = DataSanitizer()
+    original: dict[str, JsonValue] = {"sre@example.org": "first", second_key: "second"}
+    with pytest.raises(ValueError, match="Sanitized JSON keys collide"):
+        sanitizer.sanitize_arguments(original)
+    with pytest.raises(ValueError, match="Sanitized JSON keys collide"):
+        sanitizer.sanitize_text(json.dumps(original))
+
+    provider = AsyncMock(spec=LLMClient)
+    call = ToolCall("search_logs", original)
+    request = LLMRequest((AssistantMessage("", (call,)),))
+    with pytest.raises(LLMError, match="LLM request sanitization failed"):
+        asyncio.run(SanitizingLLMClient(provider).complete(request))
+    provider.complete.assert_not_awaited()
 
 
 def test_decorator_sanitizes_request_without_mutating_history_or_tool_metadata() -> None:

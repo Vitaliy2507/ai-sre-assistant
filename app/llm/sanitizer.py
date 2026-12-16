@@ -21,10 +21,20 @@ _REDACTED = "[REDACTED]"
 _SECRET_LABEL = r"(?:password|passwd|(?:x[-_])?api[ _-]?key|(?:access|refresh)[ _-]?token)"
 _SECRET_KEY = re.compile(_SECRET_LABEL, re.IGNORECASE)
 _BEARER = re.compile(r"(\bBearer[ \t]+)[A-Za-z0-9._~+/-]+=*", re.IGNORECASE)
+_CONNECTION_CREDENTIALS = re.compile(
+    r"(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|https?)://)"
+    r"[^/\s?#<>\"']+@(?=[\w\[])",
+    re.IGNORECASE,
+)
+_JWT = re.compile(
+    r"(?<![\w.-])e[w-z0-9_-][A-Za-z0-9_-]*\."
+    r"(?:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)(?![\w-]|\.[\w-])"
+)
 _ASSIGNMENT = re.compile(
     rf"""(?P<prefix>(?<![\w-])["']?{_SECRET_LABEL}["']?[ \t]*[:=][ \t]*)"""
     r"""(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-    r"""Bearer[ \t]+[A-Za-z0-9._~+/-]+=*|\[REDACTED\]|[^\s,;"'}\]]+)""",
+    r"""Bearer[ \t]+\S+|\S+)""",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(
@@ -39,35 +49,56 @@ def _redact_assignment(match: re.Match[str]) -> str:
     return f"{match['prefix']}{quote}{_REDACTED}{quote}"
 
 
+def _unique_json_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    result: dict[str, JsonValue] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key")
+        result[key] = value
+    return result
+
+
 class DataSanitizer:
-    """Redact known credential formats and email addresses in model input."""
+    """Redact recognized credential formats and email addresses."""
 
     def sanitize_text(self, text: str) -> str:
         # Parse structured context before redacting so escaped strings keep their meaning.
         if text.lstrip().startswith(("{", "[")):
             try:
-                document = json.loads(text)
+                document = json.loads(text, object_pairs_hook=_unique_json_object)
             except json.JSONDecodeError:
                 pass
             else:
                 return json.dumps(self._sanitize_value(document), ensure_ascii=False)
 
+        return self._sanitize_plain_text(text)
+
+    def _sanitize_plain_text(self, text: str) -> str:
+        text = _CONNECTION_CREDENTIALS.sub(r"\g<1>[REDACTED]@", text)
         text = _ASSIGNMENT.sub(_redact_assignment, text)
         text = _BEARER.sub(r"\g<1>[REDACTED]", text)
-        return _EMAIL.sub("[EMAIL]", text)
+        text = _EMAIL.sub("[EMAIL]", text)
+        return _JWT.sub(_REDACTED, text)
 
     def sanitize_arguments(self, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        return {
-            key: self._sanitize_value(value, bool(_SECRET_KEY.fullmatch(key)))
-            for key, value in arguments.items()
-        }
+        return self._sanitize_object(arguments, sensitive=False)
+
+    def _sanitize_object(
+        self, value: dict[str, JsonValue], sensitive: bool
+    ) -> dict[str, JsonValue]:
+        sanitized: dict[str, JsonValue] = {}
+        for key, item in value.items():
+            sanitized_key = self._sanitize_plain_text(key)
+            if sanitized_key in sanitized:
+                raise ValueError("Sanitized JSON keys collide")
+            sanitized[sanitized_key] = self._sanitize_value(
+                item, sensitive or bool(_SECRET_KEY.fullmatch(key))
+            )
+        return sanitized
 
     def _sanitize_value(self, value: JsonValue, sensitive: bool = False) -> JsonValue:
         if isinstance(value, dict):
-            return {
-                key: self._sanitize_value(item, sensitive or bool(_SECRET_KEY.fullmatch(key)))
-                for key, item in value.items()
-            }
+            return self._sanitize_object(value, sensitive)
         if isinstance(value, list):
             return [self._sanitize_value(item, sensitive) for item in value]
         if sensitive and value is not None:

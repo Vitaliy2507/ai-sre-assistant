@@ -2,6 +2,7 @@ import httpx
 from pydantic import JsonValue
 
 from app.config import Settings
+from app.provider_http import split_url_auth
 
 from .client import (
     AssistantMessage,
@@ -20,7 +21,9 @@ from .client import (
 
 class OllamaClient:
     def __init__(self, settings: Settings, http_client: httpx.AsyncClient) -> None:
-        self._url = f"{str(settings.llm_base_url).rstrip('/')}/api/chat"
+        self._url, self._auth = split_url_auth(
+            f"{str(settings.llm_base_url).rstrip('/')}/api/chat"
+        )
         self._model = settings.llm_model
         self._timeout = settings.llm_request_timeout
         self._http_client = http_client
@@ -49,8 +52,9 @@ class OllamaClient:
             ]
 
         try:
+            auth = {"auth": self._auth} if self._auth is not None else {}
             response = await self._http_client.post(
-                self._url, json=payload, timeout=self._timeout
+                self._url, json=payload, timeout=self._timeout, **auth
             )
             response.raise_for_status()
         except httpx.TimeoutException as error:

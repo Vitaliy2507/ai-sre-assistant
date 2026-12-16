@@ -16,8 +16,7 @@ from app.agent import (
     InvestigationStatus,
 )
 from app.config import Settings
-from app.llm import SanitizingLLMClient
-from app.llm.ollama import OllamaClient
+from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
@@ -66,7 +65,7 @@ async def open_orchestrator() -> AsyncIterator[AgentOrchestrator]:
             async with httpx.AsyncClient() as http_client:
                 try:
                     yield AgentOrchestrator(
-                        llm_client=SanitizingLLMClient(OllamaClient(settings, http_client)),
+                        llm_client=create_llm_client(settings, http_client),
                         tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
                         rag_context_provider=build_runbook_context,
                         max_iterations=settings.max_agent_iterations,
@@ -128,7 +127,7 @@ async def analyze_incident_with_ai(
                 )
             )
     except Exception:
-        logger.exception("Unexpected incident investigation error")
+        logger.error("Unexpected incident investigation error")
         response.status_code = 500
         status = InvestigationStatus.FAILED
     else:

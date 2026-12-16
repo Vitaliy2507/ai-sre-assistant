@@ -5,8 +5,7 @@ import httpx
 
 from app.agent import AgentOrchestrator, InvestigationRequest, InvestigationStatus
 from app.config import Settings
-from app.llm import SanitizingLLMClient
-from app.llm.ollama import OllamaClient
+from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
@@ -21,7 +20,7 @@ async def main() -> int:
 
     async with MCPClient.connect() as mcp_client, httpx.AsyncClient() as http_client:
         orchestrator = AgentOrchestrator(
-            llm_client=SanitizingLLMClient(OllamaClient(settings, http_client)),
+            llm_client=create_llm_client(settings, http_client),
             tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
             rag_context_provider=build_runbook_context,
             max_iterations=settings.max_agent_iterations,
@@ -38,8 +37,8 @@ async def main() -> int:
         return 1
     if result.status == InvestigationStatus.ITERATION_LIMIT:
         print("\nMaximum agent iterations reached.")
-    if result.error:
-        print(result.error)
+    if result.status == InvestigationStatus.FAILED:
+        print("Investigation failed.")
     return 1
 
 
