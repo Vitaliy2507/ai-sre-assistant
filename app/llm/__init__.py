@@ -14,9 +14,11 @@ from .client import (
     ToolDefinition,
     ToolResult,
 )
+from .sanitizer import DataSanitizer, SanitizingLLMClient
 
 __all__ = [
     "AssistantMessage",
+    "DataSanitizer",
     "LLMClient",
     "LLMError",
     "LLMHTTPError",
@@ -26,6 +28,7 @@ __all__ = [
     "LLMResponseError",
     "LLMTimeoutError",
     "Message",
+    "SanitizingLLMClient",
     "TextMessage",
     "ToolCall",
     "ToolDefinition",

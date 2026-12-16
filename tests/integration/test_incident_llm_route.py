@@ -12,6 +12,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from app import main
 from app.agent import InvestigationRequest, InvestigationResult, InvestigationStatus
 from app.config import Settings
+from app.llm import DataSanitizer
 from app.mcp_client import client as mcp_client_module
 
 INCIDENT = {
@@ -262,3 +263,23 @@ def test_investigations_have_separate_history_and_tool_caches(resources) -> None
     assert [len(messages) for messages in first_turns] == [2, 2]
     assert "Incident 0" in first_turns[0][-1]["content"]
     assert "Incident 1" in first_turns[1][-1]["content"]
+
+
+def test_sanitization_failure_does_not_send_an_llm_request(resources, monkeypatch) -> None:
+    events, calls, handler = resources
+
+    def broken_sanitizer(self, text):
+        raise ValueError("password=private-value")
+
+    monkeypatch.setattr(DataSanitizer, "sanitize_text", broken_sanitizer)
+    with TestClient(main.app) as client:
+        response = client.post("/incident/analyze", json=INCIDENT)
+
+    assert response.status_code == 502
+    assert response.json() == {
+        "service": "payment", "severity": "warning", "status": "failed", "iterations": 1,
+        "report": None,
+    }
+    handler.assert_not_awaited()
+    assert calls == []
+    assert events == RESOURCE_EVENTS

@@ -8,7 +8,14 @@ from mcp import ClientSession
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from app.agent import AgentOrchestrator, InvestigationMetrics, InvestigationRequest, InvestigationStatus
-from app.llm import AssistantMessage, LLMResponse, LLMTimeoutError, ToolCall, ToolResult
+from app.llm import (
+    AssistantMessage,
+    LLMResponse,
+    LLMTimeoutError,
+    SanitizingLLMClient,
+    ToolCall,
+    ToolResult,
+)
 from app.llm.client import ToolExecutionStatus
 from app.mcp_client import MCPClient, ToolExecutor
 
@@ -524,6 +531,60 @@ def test_mcp_attempt_counts_even_when_client_fails_before_session(
     assert result.metrics == InvestigationMetrics(tool_requests=1, failed=1, mcp_attempts=1)
     call_tool.assert_awaited_once_with(call)
     session.call_tool.assert_not_awaited()
+
+
+def test_sanitizer_redacts_outbound_history_on_each_iteration(dependencies) -> None:
+    provider, session, rag = dependencies
+    rag.return_value = "For timeouts, notify sre@example.org\napi_key=example-key"
+    session.call_tool.return_value = CallToolResult(content=[
+        TextContent(type="text", text="2026-12-16T12:00:00Z timeout tx-123\naccess_token=sample")
+    ])
+    first = ToolCall("search_logs", {
+        "correlation_id": "tx-123", "filter": {"password": "example-filter"}
+    })
+    second = ToolCall("get_incident_context", {"correlation_id": "tx-123"})
+    provider.complete.side_effect = [
+        LLMResponse(AssistantMessage("", (first,), "Bearer sample-reasoning")),
+        LLMResponse(AssistantMessage("refresh_token=sample-refresh", (second,))),
+        LLMResponse(AssistantMessage("Report")),
+    ]
+    agent = AgentOrchestrator(
+        SanitizingLLMClient(provider),
+        partial(ToolExecutor.discover, MCPClient(session)),
+        rag,
+        max_iterations=3,
+    )
+
+    result = asyncio.run(agent.investigate(InvestigationRequest(
+        'Payment timeout: {"password": "example-password"}', "payment", "tx-123"
+    )))
+
+    assert result.status == InvestigationStatus.COMPLETED
+    assert result.iterations == 3
+    initial, followup, final = [entry.args[0] for entry in provider.complete.await_args_list]
+    assert json.loads(initial.messages[0].content) == {
+        "incident": {
+            "description": 'Payment timeout: {"password": "[REDACTED]"}',
+            "service": "payment",
+            "correlation_id": "tx-123",
+        },
+        "reference_context": {"runbooks": "For timeouts, notify [EMAIL]\napi_key=[REDACTED]"},
+    }
+    assert followup.messages[:1] == initial.messages
+    assert final.messages[:3] == followup.messages
+    assert followup.messages[1].reasoning == "Bearer [REDACTED]"
+    assert followup.messages[1].tool_calls[0].arguments == {
+        "correlation_id": "tx-123", "filter": {"password": "[REDACTED]"}
+    }
+    assert followup.messages[2].call == followup.messages[1].tool_calls[0]
+    assert followup.messages[2].call_id == first.call_id
+    assert final.messages[3].content == "refresh_token=[REDACTED]"
+    for evidence in (followup.messages[2], final.messages[4]):
+        assert evidence.content == "2026-12-16T12:00:00Z timeout tx-123\naccess_token=[REDACTED]"
+    assert [entry.args for entry in session.call_tool.await_args_list] == [
+        ("search_logs", {"correlation_id": "tx-123", "filter": {"password": "example-filter"}}),
+        ("get_incident_context", {"correlation_id": "tx-123"}),
+    ]
 
 
 def test_iteration_limit_is_explicit(dependencies) -> None:

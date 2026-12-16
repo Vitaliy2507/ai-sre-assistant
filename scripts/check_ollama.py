@@ -3,7 +3,7 @@ import asyncio
 import httpx
 
 from app.config import Settings
-from app.llm import LLMRequest, TextMessage
+from app.llm import LLMRequest, SanitizingLLMClient, TextMessage
 from app.llm.ollama import OllamaClient
 
 
@@ -22,7 +22,8 @@ async def main() -> None:
     )
 
     async with httpx.AsyncClient() as http_client:
-        response = await OllamaClient(Settings(), http_client).complete(request)
+        client = SanitizingLLMClient(OllamaClient(Settings(), http_client))
+        response = await client.complete(request)
 
     print(response.message.content)
 

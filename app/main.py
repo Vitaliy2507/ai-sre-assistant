@@ -16,6 +16,7 @@ from app.agent import (
     InvestigationStatus,
 )
 from app.config import Settings
+from app.llm import SanitizingLLMClient
 from app.llm.ollama import OllamaClient
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
@@ -65,7 +66,7 @@ async def open_orchestrator() -> AsyncIterator[AgentOrchestrator]:
             async with httpx.AsyncClient() as http_client:
                 try:
                     yield AgentOrchestrator(
-                        llm_client=OllamaClient(settings, http_client),
+                        llm_client=SanitizingLLMClient(OllamaClient(settings, http_client)),
                         tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
                         rag_context_provider=build_runbook_context,
                         max_iterations=settings.max_agent_iterations,
