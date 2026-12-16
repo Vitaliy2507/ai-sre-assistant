@@ -33,6 +33,17 @@ from app.llm import (
         ("refresh_token: Bearer example-refresh", "refresh_token: [REDACTED]"),
         ("password=ab;cd,ef![]{}=xyz next=timeout", "password=[REDACTED] next=timeout"),
         ('password="ab;cd,ef![]{}=xyz" next=timeout', 'password="[REDACTED]" next=timeout'),
+        ('password="ab;cd";status=503,service=payment',
+         'password="[REDACTED]";status=503,service=payment'),
+        ("password=ab;cd,key=sample; status=503,service=payment",
+         "password=[REDACTED]; status=503,service=payment"),
+        ("password=ab, status=503,service=payment", "password=[REDACTED], status=503,service=payment"),
+        ('access_token=Bearer ab;part=sample, status=503', 'access_token=[REDACTED], status=503'),
+        ("password=ab;status=secret;service=secret next=timeout",
+         "password=[REDACTED] next=timeout"),
+        ('password="two words"suffix;part=sample status=503',
+         'password="[REDACTED]" status=503'),
+        ('password=prefix{"part":"sample"}suffix status=503', 'password=[REDACTED] status=503'),
         ("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.example_sig. Timeout",
          "JWT [REDACTED]. Timeout"),
         ("Encrypted JWT eyJhbGciOiJkaXIifQ..sample_iv.ciphertext.example_tag",
@@ -75,6 +86,26 @@ def test_json_context_preserves_multiline_text_and_escaped_values() -> None:
         "refresh_token": "[REDACTED]",
     }
     assert sanitizer.sanitize_text(sanitized) == sanitized
+
+
+def test_embedded_json_preserves_adjacent_fields_and_delimiters() -> None:
+    sanitizer = DataSanitizer()
+    text = (
+        'ts=12:01 event={"password":123,"status":503,"service":"payment"}'
+        ' trace=[{"accessToken":true,"attempt":2}] correlation_id=tx-123'
+    )
+    sanitized = sanitizer.sanitize_text(text)
+
+    assert sanitized == (
+        'ts=12:01 event={"password": "[REDACTED]", "status": 503, "service": "payment"}'
+        ' trace=[{"accessToken": "[REDACTED]", "attempt": 2}] correlation_id=tx-123'
+    )
+    assert sanitizer.sanitize_text(sanitized) == sanitized
+
+
+def test_embedded_json_key_collision_fails_closed() -> None:
+    with pytest.raises(ValueError, match="Sanitized JSON keys collide"):
+        DataSanitizer().sanitize_text('event={"sre@example.org":1,"ops@example.org":2}')
 
 
 @pytest.mark.parametrize(

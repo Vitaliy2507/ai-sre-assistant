@@ -31,11 +31,20 @@ _JWT = re.compile(
     r"(?:[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
     r"|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)(?![\w-]|\.[\w-])"
 )
+_FIELD = r"""(?:[\w.-]+|["'][^"'\r\n]+["'])[ \t]*[:=]"""
+# A quoted value can use a compact separator. For bare values a separator
+# without whitespace may be part of the credential, even before key=value.
+_BARE_VALUE = rf"(?:(?![,;][ \t]+{_FIELD})\S)+"
+_QUOTED_TAIL = rf"(?:(?![,;][ \t]*{_FIELD}){_BARE_VALUE})?"
 _ASSIGNMENT = re.compile(
     rf"""(?P<prefix>(?<![\w-])["']?{_SECRET_LABEL}["']?[ \t]*[:=][ \t]*)"""
-    r"""(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-    r"""Bearer[ \t]+\S+|\S+)""",
+    rf"""(?:(?P<quoted>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'){_QUOTED_TAIL}|"""
+    rf"""["'][^\r\n]*|(?:Bearer[ \t]+)?{_BARE_VALUE})""",
     re.IGNORECASE,
+)
+_TEXT_BOUNDARY = re.compile(
+    _ASSIGNMENT.pattern + r'|(?P<json_start>\{(?=\s*["}])|\[(?=\s*["{\[\]0-9tfn-]))',
+    _ASSIGNMENT.flags,
 )
 _EMAIL = re.compile(
     r"(?<![\w.+-])[A-Za-z0-9.!#$%&'*+?^_{}|~-]+@"
@@ -44,8 +53,8 @@ _EMAIL = re.compile(
 
 
 def _redact_assignment(match: re.Match[str]) -> str:
-    value = match["value"]
-    quote = value[0] if value[0] in "\"'" and value[-1] == value[0] else ""
+    quoted = match["quoted"]
+    quote = quoted[0] if quoted else ""
     return f"{match['prefix']}{quote}{_REDACTED}{quote}"
 
 
@@ -62,16 +71,29 @@ class DataSanitizer:
     """Redact recognized credential formats and email addresses."""
 
     def sanitize_text(self, text: str) -> str:
-        # Parse structured context before redacting so escaped strings keep their meaning.
-        if text.lstrip().startswith(("{", "[")):
+        # Parse JSON fragments before redacting their contents. An assignment
+        # that starts first owns its value, even if it contains JSON-like text.
+        decoder = json.JSONDecoder(object_pairs_hook=_unique_json_object)
+        parts: list[str] = []
+        cursor = plain_start = 0
+        while match := _TEXT_BOUNDARY.search(text, cursor):
+            cursor = match.end()
+            if not match["json_start"]:
+                continue
             try:
-                document = json.loads(text, object_pairs_hook=_unique_json_object)
+                document, end = decoder.raw_decode(text, match.start())
             except json.JSONDecodeError:
-                pass
-            else:
-                return json.dumps(self._sanitize_value(document), ensure_ascii=False)
+                continue
+            parts.append(self._sanitize_plain_text(text[plain_start:match.start()]))
+            sanitized = self._sanitize_value(document)
+            parts.append(
+                text[match.start():end] if sanitized == document
+                else json.dumps(sanitized, ensure_ascii=False)
+            )
+            cursor = plain_start = end
 
-        return self._sanitize_plain_text(text)
+        parts.append(self._sanitize_plain_text(text[plain_start:]))
+        return "".join(parts)
 
     def _sanitize_plain_text(self, text: str) -> str:
         text = _CONNECTION_CREDENTIALS.sub(r"\g<1>[REDACTED]@", text)

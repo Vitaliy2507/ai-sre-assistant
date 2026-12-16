@@ -2,7 +2,7 @@ from typing import Protocol
 
 import httpx
 from anyio import CancelScope
-from httpx import HTTPError
+from httpx import HTTPError, URL
 
 from app.config import Settings
 from app.llm import DataSanitizer
@@ -49,10 +49,11 @@ class EmbeddingClient:
                 overrides["embedding_model"] = model
             settings = Settings(**overrides)
 
-        self.base_url = (base_url or str(settings.embedding_base_url)).rstrip("/")
+        endpoint, self._auth = split_url_auth(base_url or str(settings.embedding_base_url))
+        self.base_url = str(endpoint).rstrip("/")
         self.model = model or settings.embedding_model
         self.request_timeout = settings.embedding_request_timeout
-        self._url, self._auth = split_url_auth(f"{self.base_url}/api/embed")
+        self._url = URL(f"{self.base_url}/api/embed")
 
     async def embed(self, text: str) -> list[float]:
         if not text.strip():
