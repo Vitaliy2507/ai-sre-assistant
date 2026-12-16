@@ -4,7 +4,7 @@ metadata:
   name: payment-service
   namespace: argocd
 spec:
-  project: default
+  project: sre-platform
 
   source:
     repoURL: https://github.com/Vitaliy2507/ai-sre-assistant.git

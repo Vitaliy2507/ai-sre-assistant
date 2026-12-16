@@ -1,0 +1,22 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: sre-platform
+  namespace: argocd
+spec:
+  description: SRE Platform Project
+
+  sourceRepos:
+    - https://github.com/Vitaliy2507/ai-sre-assistant.git
+
+  destinations:
+    - namespace: default
+      server: https://kubernetes.default.svc
+  
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: Service
+    - group: apps
+      kind: Deployment
+  
+  clusterResourceWhitelist: []
