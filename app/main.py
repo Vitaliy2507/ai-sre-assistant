@@ -7,7 +7,7 @@ from typing import Annotated
 import httpx
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from app.agent import (
     AgentOrchestrator,
@@ -24,16 +24,25 @@ app = FastAPI(title="AI SRE Assistant")
 logger = logging.getLogger(__name__)
 
 
+def _require_non_blank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Value must contain a non-whitespace character")
+    return value
+
+
+NonBlankString = Annotated[str, AfterValidator(_require_non_blank)]
+
+
 class Incident(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    service: str
+    service: NonBlankString = Field(min_length=1, max_length=253)
     severity: str
-    description: str
+    description: NonBlankString = Field(min_length=1, max_length=8192)
     duration: int = Field(ge=0)
 
 
 class IncidentAnalysisRequest(Incident):
-    correlation_id: str | None = None
+    correlation_id: Annotated[NonBlankString, Field(min_length=1, max_length=256)] | None = None
 
 
 class IncidentAnalysisResponse(BaseModel):

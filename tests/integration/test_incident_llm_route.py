@@ -21,6 +21,7 @@ INCIDENT = {
     "description": "Delayed confirmations",
     "duration": 3,
 }
+FIELD_LIMITS = {"description": 8192, "service": 253, "correlation_id": 256}
 
 
 @pytest.fixture
@@ -98,6 +99,11 @@ def test_incomplete_investigation(investigate: AsyncMock, status: InvestigationS
         INCIDENT | {"duration": -1},
         INCIDENT | {"correlation_id": 123},
         INCIDENT | {"extra_field": "unexpected"},
+        *(
+            pytest.param(INCIDENT | {field: value}, id=f"{field}-{case}")
+            for field, limit in FIELD_LIMITS.items()
+            for case, value in (("empty", ""), ("blank", " \t\n\u2003"), ("oversized", "x" * (limit + 1)))
+        ),
     ],
 )
 def test_validation_precedes_resource_acquisition(monkeypatch: pytest.MonkeyPatch, payload: dict):
@@ -108,6 +114,32 @@ def test_validation_precedes_resource_acquisition(monkeypatch: pytest.MonkeyPatc
                         lambda: open_orchestrator)
     with TestClient(main.app) as client:
         assert client.post("/incident/analyze", json=payload).status_code == 422
+
+
+@pytest.mark.parametrize("field", FIELD_LIMITS)
+@pytest.mark.parametrize("boundary", ["min", "max"])
+def test_analysis_accepts_exact_field_boundaries(
+    investigate: AsyncMock, field: str, boundary: str
+) -> None:
+    value = "é" if boundary == "min" else " " + "é" * (FIELD_LIMITS[field] - 2) + " "
+    payload = INCIDENT | {field: value}
+
+    with TestClient(main.app) as client:
+        response = client.post("/incident/analyze", json=payload)
+
+    assert response.status_code == 200
+    investigate.assert_awaited_once_with(
+        InvestigationRequest(payload["description"], payload["service"], payload.get("correlation_id"))
+    )
+
+
+@pytest.mark.parametrize("field", ["service", "description"])
+def test_incident_route_also_enforces_shared_field_limits(field: str) -> None:
+    with TestClient(main.app) as client:
+        response = client.post("/incident", json=INCIDENT | {field: "x" * (FIELD_LIMITS[field] + 1)})
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", field]
 
 
 def test_existing_routes() -> None:
