@@ -1,4 +1,4 @@
-replicaCount: 6
+replicaCount: 5
 
 image:
   repository: nginx
