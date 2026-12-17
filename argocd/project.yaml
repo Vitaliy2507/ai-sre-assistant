@@ -18,7 +18,5 @@ spec:
       kind: Service
     - group: apps
       kind: Deployment
-    - group: ""
-      kind: ConfigMap
   
   clusterResourceWhitelist: []
