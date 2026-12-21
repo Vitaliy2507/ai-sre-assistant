@@ -7,6 +7,7 @@ from typing import Annotated
 import httpx
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, Response
+from prometheus_client import CollectorRegistry
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from app.agent import (
@@ -17,12 +18,15 @@ from app.agent import (
 )
 from app.config import Settings
 from app.http_metrics import install_http_metrics
+from app.investigation_metrics import InstrumentedOrchestrator, InvestigationTelemetry, Investigator
 from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
 app = FastAPI(title="AI SRE Assistant")
-install_http_metrics(app)
+metrics_registry = CollectorRegistry()
+install_http_metrics(app, metrics_registry)
+investigation_telemetry = InvestigationTelemetry(metrics_registry)
 logger = logging.getLogger(__name__)
 
 
@@ -69,24 +73,25 @@ def analyze_incident(incident: Incident):
 
 
 @asynccontextmanager
-async def open_orchestrator() -> AsyncIterator[AgentOrchestrator]:
+async def open_orchestrator() -> AsyncIterator[Investigator]:
     settings = Settings()
     async with MCPClient.connect() as mcp_client:
         with CancelScope() as cleanup:
             async with httpx.AsyncClient() as http_client:
                 try:
-                    yield AgentOrchestrator(
+                    orchestrator = AgentOrchestrator(
                         llm_client=create_llm_client(settings, http_client),
                         tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
                         rag_context_provider=build_runbook_context,
                         max_iterations=settings.max_agent_iterations,
                         max_tool_calls=settings.max_agent_tool_calls,
                     )
+                    yield InstrumentedOrchestrator(orchestrator, investigation_telemetry)
                 finally:
                     cleanup.shield = True
 
 
-def get_orchestrator_factory() -> Callable[[], AbstractAsyncContextManager[AgentOrchestrator]]:
+def get_orchestrator_factory() -> Callable[[], AbstractAsyncContextManager[Investigator]]:
     return open_orchestrator
 
 
@@ -123,7 +128,7 @@ async def analyze_incident_with_ai(
     incident: IncidentAnalysisRequest,
     response: Response,
     orchestrator_factory: Annotated[
-        Callable[[], AbstractAsyncContextManager[AgentOrchestrator]],
+        Callable[[], AbstractAsyncContextManager[Investigator]],
         Depends(get_orchestrator_factory),
     ],
 ) -> IncidentAnalysisResponse:

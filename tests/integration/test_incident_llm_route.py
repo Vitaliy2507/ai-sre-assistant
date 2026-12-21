@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+from prometheus_client.parser import text_string_to_metric_families
 
 from app import main
 from app.agent import InvestigationRequest, InvestigationResult, InvestigationStatus
@@ -212,6 +213,50 @@ RESOURCE_EVENTS = [
 ]
 
 
+def test_investigation_and_http_metrics_share_the_application_endpoint(resources) -> None:
+    _, calls, handler = resources
+    arguments = {"correlation_id": "private-correlation-id"}
+    handler.side_effect = [
+        httpx.Response(200, json={"message": {
+            "role": "assistant", "tool_calls": [
+                {"function": {"name": "search_logs", "arguments": arguments}}
+            ],
+        }}),
+        httpx.Response(200, json={"message": {"role": "assistant", "content": "Private report"}}),
+    ]
+
+    def samples(client: TestClient) -> dict:
+        response = client.get("/metrics")
+        return {
+            (sample.name, frozenset(sample.labels.items())): sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+        }
+
+    with TestClient(main.app) as client:
+        before = samples(client)
+        response = client.post("/incident/analyze", json=INCIDENT | arguments)
+        assert response.status_code == 200
+        assert response.json()["report"] == "Private report"
+        after = samples(client)
+        exposition = client.get("/metrics").text
+
+    assert calls == [("search_logs", arguments)]
+    for name, labels, increment in (
+        ("http_requests_total", {"method": "POST", "route": "/incident/analyze", "status_code": "200"}, 1),
+        ("ai_investigations_total", {"status": "completed"}, 1),
+        ("ai_investigation_duration_seconds_count", {"status": "completed"}, 1),
+        ("ai_investigation_iterations_sum", {"status": "completed"}, 2),
+        ("ai_tool_requests_total", {}, 1),
+        ("ai_tool_results_total", {"outcome": "executed"}, 1),
+        ("ai_mcp_attempts_total", {}, 1),
+    ):
+        key = (name, frozenset(labels.items()))
+        assert after[key] - before.get(key, 0) == increment
+    assert "private-correlation-id" not in exposition
+    assert "Private report" not in exposition
+
+
 @pytest.mark.parametrize("upstream_code", [200, 503])
 def test_resources_close_after_success_and_failure(resources, upstream_code: int) -> None:
     events, _, handler = resources
@@ -228,6 +273,8 @@ def test_resources_close_after_success_and_failure(resources, upstream_code: int
 
 def test_resources_close_when_request_is_cancelled(resources) -> None:
     events, _, handler = resources
+    labels = {"status": "cancelled"}
+    before = main.metrics_registry.get_sample_value("ai_investigations_total", labels) or 0
 
     async def run() -> None:
         async with httpx.AsyncClient(
@@ -246,6 +293,7 @@ def test_resources_close_when_request_is_cancelled(resources) -> None:
 
     anyio.run(run)
     assert events == RESOURCE_EVENTS
+    assert main.metrics_registry.get_sample_value("ai_investigations_total", labels) == before + 1
 
 
 def test_setup_exception_is_sanitized_and_resources_close(resources, monkeypatch, caplog) -> None:
