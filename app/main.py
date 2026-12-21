@@ -16,11 +16,13 @@ from app.agent import (
     InvestigationStatus,
 )
 from app.config import Settings
+from app.http_metrics import install_http_metrics
 from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
 app = FastAPI(title="AI SRE Assistant")
+install_http_metrics(app)
 logger = logging.getLogger(__name__)
 
 
