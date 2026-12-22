@@ -7,7 +7,6 @@ from typing import Annotated
 import httpx
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, Response
-from prometheus_client import CollectorRegistry
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from app.agent import (
@@ -19,12 +18,12 @@ from app.agent import (
 from app.config import Settings
 from app.http_metrics import install_http_metrics
 from app.investigation_metrics import InstrumentedOrchestrator, InvestigationTelemetry, Investigator
+from app.metrics import metrics_registry
 from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
 app = FastAPI(title="AI SRE Assistant")
-metrics_registry = CollectorRegistry()
 install_http_metrics(app, metrics_registry)
 investigation_telemetry = InvestigationTelemetry(metrics_registry)
 logger = logging.getLogger(__name__)

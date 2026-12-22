@@ -213,7 +213,7 @@ RESOURCE_EVENTS = [
 ]
 
 
-def test_investigation_and_http_metrics_share_the_application_endpoint(resources) -> None:
+def test_llm_investigation_and_http_metrics_share_the_application_endpoint(resources) -> None:
     _, calls, handler = resources
     arguments = {"correlation_id": "private-correlation-id"}
     handler.side_effect = [
@@ -244,6 +244,8 @@ def test_investigation_and_http_metrics_share_the_application_endpoint(resources
     assert calls == [("search_logs", arguments)]
     for name, labels, increment in (
         ("http_requests_total", {"method": "POST", "route": "/incident/analyze", "status_code": "200"}, 1),
+        ("ai_llm_requests_total", {"status": "success"}, 2),
+        ("ai_llm_request_duration_seconds_count", {"status": "success"}, 2),
         ("ai_investigations_total", {"status": "completed"}, 1),
         ("ai_investigation_duration_seconds_count", {"status": "completed"}, 1),
         ("ai_investigation_iterations_sum", {"status": "completed"}, 2),
@@ -255,6 +257,7 @@ def test_investigation_and_http_metrics_share_the_application_endpoint(resources
         assert after[key] - before.get(key, 0) == increment
     assert "private-correlation-id" not in exposition
     assert "Private report" not in exposition
+    assert INCIDENT["description"] not in exposition
 
 
 @pytest.mark.parametrize("upstream_code", [200, 503])
@@ -352,6 +355,15 @@ def test_sanitization_failure_does_not_send_an_llm_request(resources, monkeypatc
     def broken_sanitizer(self, text):
         raise ValueError("password=private-value")
 
+    def llm_samples():
+        return [
+            sample
+            for metric in main.metrics_registry.collect()
+            if metric.name.startswith("ai_llm_")
+            for sample in metric.samples
+        ]
+
+    before = llm_samples()
     monkeypatch.setattr(DataSanitizer, "sanitize_text", broken_sanitizer)
     with TestClient(main.app) as client:
         response = client.post("/incident/analyze", json=INCIDENT)
@@ -362,6 +374,7 @@ def test_sanitization_failure_does_not_send_an_llm_request(resources, monkeypatc
         "report": None,
     }
     handler.assert_not_awaited()
+    assert llm_samples() == before
     assert calls == []
     assert events == RESOURCE_EVENTS
 
