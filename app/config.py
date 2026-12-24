@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from pydantic import Field, HttpUrl, StringConstraints, field_validator
+from pydantic import Field, HttpUrl, SecretStr, StringConstraints, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +22,11 @@ class Settings(BaseSettings):
 
     max_agent_iterations: int = Field(default=5, gt=0)
     max_agent_tool_calls: int = Field(default=10, gt=0)
+    alertmanager_webhook_token: SecretStr | None = Field(default=None, repr=False)
+    max_investigation_queue_size: int = Field(default=20, gt=0)
+    max_concurrent_investigations: int = Field(default=1, gt=0)
+    investigation_dedup_ttl_seconds: int = Field(default=86400, gt=0)
+    investigation_dedup_capacity: int = Field(default=10000, gt=0)
     rag_top_k: int = Field(default=3, gt=0)
     rag_min_similarity_score: float = Field(default=0.65, ge=-1, le=1, allow_inf_nan=False)
 

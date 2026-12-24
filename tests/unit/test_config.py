@@ -110,3 +110,27 @@ def test_invalid_provider_url_does_not_expose_credentials_in_error_text() -> Non
 
     assert "Base URL must not contain a query or fragment" in str(error.value)
     assert "pw-test" not in str(error.value)
+
+
+@pytest.mark.parametrize("name", [
+    "MAX_INVESTIGATION_QUEUE_SIZE", "MAX_CONCURRENT_INVESTIGATIONS",
+    "INVESTIGATION_DEDUP_CAPACITY", "INVESTIGATION_DEDUP_TTL_SECONDS",
+])
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "invalid"])
+def test_invalid_webhook_settings(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+def test_webhook_secret_is_optional_and_redacted(monkeypatch):
+    assert Settings().alertmanager_webhook_token is None
+    placeholder = "test-only-placeholder"
+    monkeypatch.setenv("ALERTMANAGER_WEBHOOK_TOKEN", placeholder)
+    settings = Settings()
+    assert settings.alertmanager_webhook_token.get_secret_value() == placeholder
+    assert placeholder not in repr(settings)
+    assert placeholder not in settings.model_dump_json()
+    with pytest.raises(ValidationError) as error:
+        Settings(max_investigation_queue_size=0)
+    assert placeholder not in str(error.value)

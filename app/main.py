@@ -1,4 +1,6 @@
 import logging
+import re
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from functools import partial
@@ -6,8 +8,8 @@ from typing import Annotated
 
 import httpx
 from anyio import CancelScope
-from fastapi import Depends, FastAPI, Response
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from fastapi import Depends, FastAPI, Request, Response
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
 
 from app.agent import (
     AgentOrchestrator,
@@ -15,6 +17,8 @@ from app.agent import (
     InvestigationResult,
     InvestigationStatus,
 )
+from app.alertmanager import InvalidAlertText, Notification, Summary
+from app.investigation_queue import Factory, InvestigationQueue, WebhookTelemetry
 from app.config import Settings
 from app.http_metrics import install_http_metrics
 from app.investigation_metrics import InstrumentedOrchestrator, InvestigationTelemetry, Investigator
@@ -23,7 +27,23 @@ from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
 from app.rag.context import build_runbook_context
 
-app = FastAPI(title="AI SRE Assistant")
+webhook_metrics = WebhookTelemetry(metrics_registry)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    settings = Settings()
+    application.state.alertmanager_webhook_token = settings.alertmanager_webhook_token
+    queue = InvestigationQueue(settings, webhook_metrics)
+    application.state.investigations = queue
+    queue.start()
+    try:
+        yield
+    finally:
+        await queue.close()
+
+
+app = FastAPI(title="AI SRE Assistant", lifespan=lifespan)
 install_http_metrics(app, metrics_registry)
 investigation_telemetry = InvestigationTelemetry(metrics_registry)
 logger = logging.getLogger(__name__)
@@ -164,3 +184,57 @@ async def analyze_incident_with_ai(
             else None
         ),
     )
+
+
+@app.post(
+    "/webhooks/alertmanager",
+    responses={code: {"model": Summary} for code in (202, 401, 422, 503)},
+    description="Requires Bearer authentication. Alertmanager v4 JSON, up to 1 MiB and 100 alerts per group.",
+)
+async def alertmanager_webhook(
+    request: Request,
+    response: Response,
+    factory: Annotated[Factory, Depends(get_orchestrator_factory)],
+) -> Summary:
+    secret = request.app.state.alertmanager_webhook_token
+    if secret is None or not secret.get_secret_value().strip():
+        response.status_code = 503
+        webhook_metrics.requests.labels("disabled").inc()
+        return Summary()
+
+    headers = request.headers.getlist("authorization")
+    match = None
+    if len(headers) == 1:
+        match = re.fullmatch(r"Bearer ([a-z0-9._~+/-]+=*)", headers[0], re.IGNORECASE | re.ASCII)
+    if not match or not secrets.compare_digest(
+        match[1].encode("utf-8"), secret.get_secret_value().encode("utf-8")
+    ):
+        response.status_code = 401
+        response.headers["WWW-Authenticate"] = "Bearer"
+        webhook_metrics.requests.labels("unauthorized").inc()
+        return Summary()
+
+    # Bound input before JSON decoding and never echo validation errors or input.
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024 * 1024:
+            response.status_code = 422
+            webhook_metrics.requests.labels("invalid").inc()
+            return Summary()
+        body.extend(chunk)
+    try:
+        notification = Notification.model_validate_json(body)
+        summary = await request.app.state.investigations.submit(notification, factory)
+    except (ValidationError, InvalidAlertText):
+        response.status_code = 422
+        webhook_metrics.requests.labels("invalid").inc()
+        return Summary()
+
+    if summary.rejected:
+        response.status_code, outcome = 503, "rejected"
+    elif summary.accepted:
+        response.status_code, outcome = 202, "accepted"
+    else:
+        outcome = "duplicate" if summary.duplicate else "ignored"
+    webhook_metrics.requests.labels(outcome).inc()
+    return summary
