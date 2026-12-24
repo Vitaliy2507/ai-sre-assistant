@@ -24,6 +24,48 @@ grafana:
 alertmanager:
   enabled: true
 
+  alertmanagerSpec:
+    secrets:
+      - alertmanager-webhook
+
+  config:
+    route:
+      receiver: "null"
+      group_by:
+        - namespace
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 12h
+
+      routes:
+        - receiver: "null"
+          matchers:
+            - 'alertname="Watchdog"'
+
+        - receiver: ai-sre-assistant
+          matchers:
+            - 'ai_investigation="true"'
+          group_by:
+            - namespace
+            - service
+            - alertname
+          group_wait: 30s
+          group_interval: 5m
+          repeat_interval: 4h
+          continue: true
+
+    receivers:
+      - name: "null"
+
+      - name: ai-sre-assistant
+        webhook_configs:
+          - url: http://ai-sre-assistant-dev.ai-sre-dev.svc.cluster.local:8000/webhooks/alertmanager
+            send_resolved: true
+            http_config:
+              authorization:
+                type: Bearer
+                credentials_file: /etc/alertmanager/secrets/alertmanager-webhook/token
+
 kubeEtcd:
   enabled: false
 
