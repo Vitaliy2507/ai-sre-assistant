@@ -1,0 +1,36 @@
+{
+  "receiver": "sre-investigations",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "CheckoutLatencyHigh",
+        "ai_investigation": "true",
+        "service": "checkout",
+        "severity": "warning"
+      },
+      "annotations": {
+        "summary": "Checkout latency exceeds 2 seconds"
+      },
+      "startsAt": "2026-12-01T12:00:00.123456789Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "https://prometheus.example.org/graph?g0.expr=checkout_latency_seconds%3E2&g0.tab=1",
+      "fingerprint": "cf417619329dbe32"
+    }
+  ],
+  "notification_reason": "initial",
+  "groupLabels": {"alertname": "CheckoutLatencyHigh"},
+  "commonLabels": {
+    "alertname": "CheckoutLatencyHigh",
+    "ai_investigation": "true",
+    "service": "checkout",
+    "severity": "warning"
+  },
+  "commonAnnotations": {"summary": "Checkout latency exceeds 2 seconds"},
+  "routeLabels": {"team": "payments"},
+  "externalURL": "https://alertmanager.example.org",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"CheckoutLatencyHigh\"}",
+  "truncatedAlerts": 0
+}
