@@ -1,4 +1,6 @@
+import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -174,3 +176,67 @@ def test_unauthorized_before_body_read(endpoint, values, monkeypatch, caplog):
     output = response.text + retry.text + client.get("/metrics").text + caplog.text
     for value in (TOKEN, "wrong-placeholder"):
         assert value not in output
+
+
+@pytest.fixture
+def upstream_notification():
+    path = Path(__file__).parents[1] / "fixtures" / "alertmanager-v0.35.1.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_upstream_notification_and_retry(endpoint, upstream_notification, legacy):
+    client, investigate = endpoint
+    if legacy:
+        del upstream_notification["notification_reason"]
+        del upstream_notification["routeLabels"]
+    first = client.post(PATH, json=upstream_notification)
+    assert first.status_code == 202 and first.json()["accepted"] == 1
+    client.portal.call(main.app.state.investigations.queue.join)
+    retry = client.post(PATH, json=upstream_notification)
+    assert retry.status_code == 200 and retry.json()["duplicate"] == 1
+    investigate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("extra", [
+    {"notification_reason": "x" * 8193},
+    {"routeLabels": {"team": "x" * 1025}},
+    {"routeLabels": {"x" * 254: "team"}},
+    {"routeLabels": {str(i): "team" for i in range(65)}},
+    {"routeLabels": {"team": False}},
+    {"unknown": "unexpected"},
+])
+def test_upstream_metadata_bounds(endpoint, upstream_notification, extra):
+    client, investigate = endpoint
+    assert client.post(PATH, json=upstream_notification | extra).status_code == 422
+    assert_no_work()
+    investigate.assert_not_awaited()
+
+
+def test_route_labels_cannot_opt_in(endpoint, upstream_notification):
+    client, investigate = endpoint
+    del upstream_notification["alerts"][0]["labels"]["ai_investigation"]
+    upstream_notification["routeLabels"]["ai_investigation"] = "true"
+    response = client.post(PATH, json=upstream_notification)
+    assert response.status_code == 200 and response.json()["ignored"] == 1
+    investigate.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("extra", "kind", "field"), [
+    ({"private-key": "private-content"}, "extra_forbidden", "body"),
+    ({"alerts": [ALERT | {"private-key": "private-content"}]}, "extra_forbidden", "alerts"),
+    ({"routeLabels": {"private-key": ["private-content"]}}, "string_type", "routeLabels"),
+    ({"alerts": [ALERT | {"labels": {"private-key": 123}}]}, "string_type", "alerts.labels"),
+    ({"notification_reason": "private-content" * 600}, "string_too_long", "notification_reason"),
+])
+def test_validation_log_only_contains_safe_categories(endpoint, caplog, extra, kind, field):
+    client, _ = endpoint
+    result = client.post(PATH, json=payload(ALERT) | extra)
+    assert result.status_code == 422
+    records = [record for record in caplog.records if record.name == main.logger.name]
+    assert len(records) == 1
+    record = records[0]
+    assert (record.validation_type, record.validation_field) == (kind, field)
+    assert record.exc_info is None
+    for private in ("private-key", "private-content", "private-value", TOKEN):
+        assert private not in repr(vars(record))

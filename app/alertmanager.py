@@ -83,6 +83,8 @@ class Notification(BaseModel):
     status: Status
     alerts: list[Alert] = Field(min_length=1, max_length=100)
     receiver: Text = ""
+    notification_reason: Text = ""
+    routeLabels: Labels = Field(default_factory=dict)
     groupKey: Text = ""
     groupLabels: Labels = Field(default_factory=dict)
     commonLabels: Labels = Field(default_factory=dict)

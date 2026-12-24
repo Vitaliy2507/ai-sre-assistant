@@ -17,7 +17,7 @@ from app.agent import (
     InvestigationResult,
     InvestigationStatus,
 )
-from app.alertmanager import InvalidAlertText, Notification, Summary
+from app.alertmanager import Alert, InvalidAlertText, Notification, Summary
 from app.investigation_queue import Factory, InvestigationQueue, WebhookTelemetry
 from app.config import Settings
 from app.http_metrics import install_http_metrics
@@ -186,6 +186,37 @@ async def analyze_incident_with_ai(
     )
 
 
+_VALIDATION_TYPES = frozenset({
+    "json_invalid", "extra_forbidden", "missing", "literal_error", "model_type",
+    "dict_type", "list_type", "string_type", "string_too_long", "string_too_short",
+    "string_pattern_mismatch", "too_long", "too_short", "int_type", "value_error",
+    "greater_than_equal", "less_than_equal", "timezone_aware", "datetime_parsing",
+})
+
+
+def _validation_details(error: ValidationError) -> tuple[str, str]:
+    # Only the first error is reported. Map keys and extra fields are untrusted.
+    first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+    kind = first["type"] if first["type"] in _VALIDATION_TYPES else "other"
+    loc = first["loc"]
+    field = "body"
+    if loc and loc[0] in Notification.model_fields:
+        field = loc[0]
+        if field == "alerts" and len(loc) >= 3 and loc[2] in Alert.model_fields:
+            field = f"alerts.{loc[2]}"
+    return kind, field
+
+
+def _invalid_webhook(response: Response, kind: str, field: str) -> Summary:
+    logger.warning(
+        "Alertmanager webhook validation failed",
+        extra={"validation_type": kind, "validation_field": field},
+    )
+    response.status_code = 422
+    webhook_metrics.requests.labels("invalid").inc()
+    return Summary()
+
+
 @app.post(
     "/webhooks/alertmanager",
     responses={code: {"model": Summary} for code in (202, 401, 422, 503)},
@@ -218,17 +249,15 @@ async def alertmanager_webhook(
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 1024 * 1024:
-            response.status_code = 422
-            webhook_metrics.requests.labels("invalid").inc()
-            return Summary()
+            return _invalid_webhook(response, "body_too_large", "body")
         body.extend(chunk)
     try:
         notification = Notification.model_validate_json(body)
         summary = await request.app.state.investigations.submit(notification, factory)
-    except (ValidationError, InvalidAlertText):
-        response.status_code = 422
-        webhook_metrics.requests.labels("invalid").inc()
-        return Summary()
+    except ValidationError as error:
+        return _invalid_webhook(response, *_validation_details(error))
+    except InvalidAlertText:
+        return _invalid_webhook(response, "invalid_alert_text", "alerts")
 
     if summary.rejected:
         response.status_code, outcome = 503, "rejected"
