@@ -134,3 +134,38 @@ def test_webhook_secret_is_optional_and_redacted(monkeypatch):
     with pytest.raises(ValidationError) as error:
         Settings(max_investigation_queue_size=0)
     assert placeholder not in str(error.value)
+
+
+def test_retry_settings(monkeypatch):
+    settings = Settings()
+    assert (settings.llm_max_retries, settings.llm_retry_base_delay, settings.llm_retry_max_delay) == (2, 1, 10)
+    monkeypatch.setenv("LLM_MAX_RETRIES", "0")
+    monkeypatch.setenv("LLM_RETRY_BASE_DELAY", "0.5")
+    monkeypatch.setenv("LLM_RETRY_MAX_DELAY", "0.5")
+    settings = Settings()
+    assert settings.llm_max_retries == 0
+    assert settings.llm_retry_base_delay == settings.llm_retry_max_delay == 0.5
+
+
+@pytest.mark.parametrize("options", [
+    {"llm_max_retries": -1}, {"llm_max_retries": 1.5},
+    {"llm_retry_base_delay": 11}, {"llm_retry_max_delay": 0.5},
+    *[{field: value} for field in ("llm_retry_base_delay", "llm_retry_max_delay")
+      for value in (0, -1, "nan", "inf")],
+])
+def test_invalid_retry_settings(options):
+    with pytest.raises(ValidationError):
+        Settings(**options)
+
+
+def test_investigation_timeout_settings(monkeypatch):
+    assert Settings().investigation_timeout_seconds == 300
+    monkeypatch.setenv("INVESTIGATION_TIMEOUT_SECONDS", "1.25")
+    assert Settings().investigation_timeout_seconds == 1.25
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "inf", "-inf", "nan", "invalid"])
+def test_invalid_investigation_timeout(monkeypatch, value):
+    monkeypatch.setenv("INVESTIGATION_TIMEOUT_SECONDS", value)
+    with pytest.raises(ValidationError):
+        Settings()

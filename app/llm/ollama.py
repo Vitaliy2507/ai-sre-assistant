@@ -1,3 +1,6 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
 import httpx
 from pydantic import JsonValue
 
@@ -6,6 +9,8 @@ from app.provider_http import split_url_auth
 
 from .client import (
     AssistantMessage,
+    LLMConnectionError,
+    LLMConnectTimeoutError,
     LLMError,
     LLMHTTPError,
     LLMInvalidToolCall,
@@ -57,10 +62,18 @@ class OllamaClient:
                 self._url, json=payload, timeout=self._timeout, **auth
             )
             response.raise_for_status()
+        except httpx.ConnectTimeout as error:
+            raise LLMConnectTimeoutError("Ollama request timed out") from error
+        except httpx.ConnectError as error:
+            raise LLMConnectionError("Ollama request failed") from error
         except httpx.TimeoutException as error:
             raise LLMTimeoutError("Ollama request timed out") from error
         except httpx.HTTPStatusError as error:
-            raise LLMHTTPError(error.response.status_code) from error
+            status = error.response.status_code
+            delay = None
+            if status in (429, 503):
+                delay = _retry_after(error.response.headers.get("Retry-After"), datetime.now(timezone.utc))
+            raise LLMHTTPError(status, retry_after=delay) from error
         except httpx.RequestError as error:
             raise LLMError("Ollama request failed") from error
 
@@ -70,6 +83,21 @@ class OllamaClient:
             raise LLMResponseError("Ollama returned invalid JSON") from error
 
         return LLMResponse(message=_decode_message(data))
+
+
+def _retry_after(header: str | None, now: datetime) -> float | None:
+    if not header:
+        return None
+    value = header.strip()
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0.0, (date - now).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _encode_message(message: Message) -> dict[str, JsonValue]:

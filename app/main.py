@@ -104,6 +104,7 @@ async def open_orchestrator() -> AsyncIterator[Investigator]:
                         rag_context_provider=build_runbook_context,
                         max_iterations=settings.max_agent_iterations,
                         max_tool_calls=settings.max_agent_tool_calls,
+                        investigation_timeout_seconds=settings.investigation_timeout_seconds,
                     )
                     yield InstrumentedOrchestrator(orchestrator, investigation_telemetry)
                 finally:
@@ -134,13 +135,13 @@ def create_incident(incident: Incident):
     "/incident/analyze",
     description=(
         "Run the investigation within the HTTP request. HTTP 200 includes a report "
-        "with status completed or partial. Failed investigations and iteration limit "
+        "with status completed or partial. Failures, timeouts and iteration limit "
         "responses use the same schema with a null report."
     ),
     responses={
         500: {"model": IncidentAnalysisResponse, "description": "Internal investigation error"},
         502: {"model": IncidentAnalysisResponse, "description": "Investigation failed"},
-        504: {"model": IncidentAnalysisResponse, "description": "Iteration limit reached"},
+        504: {"model": IncidentAnalysisResponse, "description": "Iteration limit or investigation deadline reached"},
     },
 )
 async def analyze_incident_with_ai(
@@ -169,7 +170,7 @@ async def analyze_incident_with_ai(
         status = result.status
         if status == InvestigationStatus.FAILED:
             response.status_code = 502
-        elif status == InvestigationStatus.ITERATION_LIMIT:
+        elif status in (InvestigationStatus.ITERATION_LIMIT, InvestigationStatus.TIMEOUT):
             response.status_code = 504
 
     return IncidentAnalysisResponse(

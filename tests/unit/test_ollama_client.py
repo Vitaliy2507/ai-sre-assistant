@@ -254,3 +254,14 @@ def test_provider_url_credentials_are_sent_as_auth_and_excluded_from_logs(caplog
         assert complete(handler, settings=settings).message.content == "OK"
     assert "test-user" not in caplog.text
     assert "test-password" not in caplog.text
+
+
+@pytest.mark.parametrize("header, expected", [
+    ("5", 5), ("Wed, 21 Oct 2015 07:28:00 GMT", 5),
+    ("Wed, 21 Oct 2015 07:27:00 GMT", 0), ("invalid", None), ("-1", None),
+])
+def test_retry_after_parsing(header, expected):
+    from datetime import datetime, timezone
+    from app.llm.ollama import _retry_after
+
+    assert _retry_after(header, datetime(2015, 10, 21, 7, 27, 55, tzinfo=timezone.utc)) == expected

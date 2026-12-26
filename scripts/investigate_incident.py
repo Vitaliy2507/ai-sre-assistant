@@ -25,6 +25,7 @@ async def main() -> int:
             rag_context_provider=build_runbook_context,
             max_iterations=settings.max_agent_iterations,
             max_tool_calls=settings.max_agent_tool_calls,
+            investigation_timeout_seconds=settings.investigation_timeout_seconds,
         )
         result = await orchestrator.investigate(incident)
 
@@ -37,6 +38,8 @@ async def main() -> int:
         return 1
     if result.status == InvestigationStatus.ITERATION_LIMIT:
         print("\nMaximum agent iterations reached.")
+    if result.status == InvestigationStatus.TIMEOUT:
+        print("Investigation deadline exceeded.")
     if result.status == InvestigationStatus.FAILED:
         print("Investigation failed.")
     return 1

@@ -1,5 +1,7 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,8 +12,9 @@ from fastapi.testclient import TestClient
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 from prometheus_client.parser import text_string_to_metric_families
 
-from app import main
+from app import main, model_clients
 from app.agent import InvestigationRequest, InvestigationResult, InvestigationStatus
+from app.agent import orchestrator
 from app.config import Settings
 from app.llm import DataSanitizer
 from app.mcp_client import client as mcp_client_module
@@ -157,6 +160,10 @@ def resources(monkeypatch: pytest.MonkeyPatch):
     events = []
     calls = []
     handler = AsyncMock()
+    monkeypatch.setattr(
+        model_clients, "RetryingLLMClient",
+        partial(model_clients.RetryingLLMClient, jitter=lambda low, high: low),
+    )
 
     @asynccontextmanager
     async def stdio(params):
@@ -431,3 +438,54 @@ def test_report_sanitization_on_public_route(resources, monkeypatch, partial, co
         if partial:
             expected = f"Partial investigation: Tool call budget exceeded: 2 requested, limit 1.\n\n{expected}"
         assert response.json()["report"] == expected
+
+
+def test_retry_after_tool_result_preserves_iteration_and_mcp_counts(resources):
+    events, calls, handler = resources
+    tool = {"function": {"name": "search_logs", "arguments": {"correlation_id": "tx-1"}}}
+    handler.side_effect = [
+        httpx.Response(200, json={"message": {"role": "assistant", "tool_calls": [tool]}}),
+        httpx.Response(502),
+        httpx.Response(200, json={"message": {"role": "assistant", "content": "Report"}}),
+    ]
+    with TestClient(main.app) as client:
+        response = client.post("/incident/analyze", json=INCIDENT | {"correlation_id": "tx-1"})
+
+    assert response.status_code == 200
+    assert response.json()["iterations"] == 2
+    assert calls == [("search_logs", {"correlation_id": "tx-1"})]
+    assert events == RESOURCE_EVENTS
+    _, failed, retry = handler.await_args_list
+    assert failed.args[0].content == retry.args[0].content
+    assert json.loads(retry.args[0].content)["messages"][-1]["content"] == "Evidence"
+
+
+def test_deadline_returns_504_and_closes_resources(resources, monkeypatch):
+    events, calls, handler = resources
+    monkeypatch.setattr(main, "Settings", lambda: Settings(
+        _env_file=None, investigation_timeout_seconds=42,
+    ))
+    timers = []
+
+    def capture(seconds):
+        assert seconds == 42
+        timers.append(asyncio.timeout(seconds))
+        return timers[-1]
+
+    monkeypatch.setattr(orchestrator, "timeout", capture)
+
+    async def blocked(request):
+        timers[-1].reschedule(asyncio.get_running_loop().time())
+        await asyncio.sleep(0)
+        pytest.fail("Expected cancellation")
+
+    handler.side_effect = blocked
+    with TestClient(main.app) as client:
+        response = client.post("/incident/analyze", json=INCIDENT)
+    assert response.status_code == 504
+    assert response.json() == {
+        "service": "payment", "severity": "warning", "status": "timeout",
+        "iterations": 1, "report": None,
+    }
+    assert events == RESOURCE_EVENTS
+    assert not calls

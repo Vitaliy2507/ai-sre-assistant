@@ -15,10 +15,17 @@ class LLMTelemetry:
             "ai_llm_requests_total", "Total LLM requests by status.",
             ("status",), registry=registry,
         )
+        self.retries = Counter(
+            "ai_llm_retries_total", "Additional LLM attempts by preceding failure.",
+            ("reason",), registry=registry,
+        )
         self.duration = Histogram(
             "ai_llm_request_duration_seconds", "LLM request duration in seconds by status.",
             ("status",), buckets=_DURATION_BUCKETS, registry=registry,
         )
+
+    def record_retry(self, reason: str) -> None:
+        self.retries.labels(reason).inc()
 
     def record(self, status: str, duration: float) -> None:
         self.requests.labels(status).inc()

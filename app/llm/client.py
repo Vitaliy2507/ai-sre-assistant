@@ -79,8 +79,17 @@ class LLMTimeoutError(LLMError):
     pass
 
 
+class LLMConnectionError(LLMError):
+    """Connection establishment failed before the request was sent."""
+
+
+class LLMConnectTimeoutError(LLMTimeoutError, LLMConnectionError):
+    """Timeout while establishing a connection."""
+
+
 class LLMHTTPError(LLMError):
-    def __init__(self, status_code: int) -> None:
+    def __init__(self, status_code: int, retry_after: float | None = None) -> None:
+        self.retry_after = retry_after
         self.status_code = status_code
         super().__init__(f"LLM provider returned HTTP {status_code}")
 

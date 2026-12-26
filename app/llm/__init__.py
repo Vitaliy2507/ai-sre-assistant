@@ -1,6 +1,8 @@
 from .client import (
     AssistantMessage,
     LLMClient,
+    LLMConnectionError,
+    LLMConnectTimeoutError,
     LLMError,
     LLMHTTPError,
     LLMInvalidToolCall,
@@ -14,12 +16,15 @@ from .client import (
     ToolDefinition,
     ToolResult,
 )
+from .retry import RetryingLLMClient
 from .sanitizer import DataSanitizer, SanitizingLLMClient
 
 __all__ = [
     "AssistantMessage",
     "DataSanitizer",
     "LLMClient",
+    "LLMConnectionError",
+    "LLMConnectTimeoutError",
     "LLMError",
     "LLMHTTPError",
     "LLMInvalidToolCall",
@@ -28,6 +33,7 @@ __all__ = [
     "LLMResponseError",
     "LLMTimeoutError",
     "Message",
+    "RetryingLLMClient",
     "SanitizingLLMClient",
     "TextMessage",
     "ToolCall",

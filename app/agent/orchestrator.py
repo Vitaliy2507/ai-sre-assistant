@@ -1,4 +1,7 @@
+from asyncio import get_running_loop, timeout
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from math import isfinite
 
 from app.llm import DataSanitizer, LLMClient, LLMError, LLMRequest, Message, TextMessage
 from app.llm.client import ToolExecutionStatus
@@ -6,6 +9,12 @@ from app.mcp_client import ToolExecutor, ToolRejectedError
 
 from .models import InvestigationMetrics, InvestigationRequest, InvestigationResult, InvestigationStatus
 from .prompts import BUDGET_FINALIZATION_INSTRUCTIONS, SYSTEM_PROMPT, investigation_prompt
+
+
+@dataclass
+class _Progress:
+    iterations: int = 0
+    metrics: InvestigationMetrics = field(default_factory=InvestigationMetrics)
 
 
 class AgentOrchestrator:
@@ -16,11 +25,15 @@ class AgentOrchestrator:
         rag_context_provider: Callable[[str, str | None], Awaitable[str]],
         max_iterations: int,
         max_tool_calls: int = 10,
+        investigation_timeout_seconds: float = 300,
     ) -> None:
         if max_iterations < 1:
             raise ValueError("max_iterations must be positive")
         if max_tool_calls < 1:
             raise ValueError("max_tool_calls must be positive")
+        if not isfinite(investigation_timeout_seconds) or investigation_timeout_seconds <= 0:
+            raise ValueError("investigation_timeout_seconds must be positive and finite")
+        self._timeout_seconds = investigation_timeout_seconds
         self._llm_client = llm_client
         self._new_tool_executor = tool_executor_factory
         self._rag_context_provider = rag_context_provider
@@ -29,6 +42,28 @@ class AgentOrchestrator:
         self._sanitizer = DataSanitizer()
 
     async def investigate(self, request: InvestigationRequest) -> InvestigationResult:
+        progress = _Progress()
+        deadline = timeout(self._timeout_seconds)
+        try:
+            async with deadline:
+                result = await self._run(request, progress)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        else:
+            # Synchronous finalization can finish before the timer callback runs.
+            expires_at = deadline.when()
+            if not deadline.expired() and expires_at is not None and get_running_loop().time() < expires_at:
+                return result
+
+        return InvestigationResult(
+            InvestigationStatus.TIMEOUT,
+            progress.iterations,
+            error="Investigation deadline exceeded",
+            metrics=progress.metrics,
+        )
+
+    async def _run(self, request: InvestigationRequest, progress: _Progress) -> InvestigationResult:
         try:
             context = await self._rag_context_provider(request.description, request.service)
         except Exception as error:
@@ -47,9 +82,10 @@ class AgentOrchestrator:
             TextMessage(role="user", content=investigation_prompt(request, context))
         ]
         tool_failure = None
-        metrics = InvestigationMetrics()
+        metrics = progress.metrics
 
         for iteration in range(1, self._max_iterations + 1):
+            progress.iterations = iteration
             try:
                 response = await self._llm_client.complete(
                     LLMRequest(tuple(messages), SYSTEM_PROMPT, executor.tools)
@@ -84,7 +120,8 @@ class AgentOrchestrator:
                     f"limit {self._max_tool_calls}"
                 )
                 if metrics.executed and iteration < self._max_iterations:
-                    return await self._finalize_partial(messages, iteration + 1, metrics, reason)
+                    progress.iterations = iteration + 1
+                    return await self._finalize_partial(messages, progress.iterations, metrics, reason)
                 return InvestigationResult(
                     InvestigationStatus.FAILED,
                     iteration,
