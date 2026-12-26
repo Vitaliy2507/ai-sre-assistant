@@ -46,7 +46,7 @@ class HttpMetricsMiddleware:
                 if method not in _HTTP_METHODS:
                     method = "OTHER"
                 self.requests.labels(method, route, str(status_code)).inc()
-                self.duration.labels(method, route).observe(monotonic() - start)
+                self.duration.labels(method, route, str(status_code)).observe(monotonic() - start)
 
 
 def install_http_metrics(app: FastAPI, registry: CollectorRegistry | None = None) -> None:
@@ -60,8 +60,8 @@ def install_http_metrics(app: FastAPI, registry: CollectorRegistry | None = None
     )
     duration = Histogram(
         "http_request_duration_seconds",
-        "HTTP request duration in seconds by method and route.",
-        ("method", "route"),
+        "HTTP request duration in seconds by method, route and status code.",
+        ("method", "route", "status_code"),
         buckets=_DURATION_BUCKETS,
         registry=registry,
     )
