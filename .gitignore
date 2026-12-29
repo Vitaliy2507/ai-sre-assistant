@@ -5,3 +5,11 @@ __pycache__/
 .env
 .env.jenkins
 .DS_Store
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+crash.log
+crash.*.log
