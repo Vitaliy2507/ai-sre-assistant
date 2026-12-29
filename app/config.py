@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     investigation_dedup_ttl_seconds: int = Field(default=86400, gt=0)
     investigation_dedup_capacity: int = Field(default=10000, gt=0)
     rag_top_k: int = Field(default=3, gt=0)
+    rag_embedding_cache_max_entries: int = Field(default=1000, gt=0)
     rag_min_similarity_score: float = Field(default=0.65, ge=-1, le=1, allow_inf_nan=False)
 
     @field_validator("llm_base_url", "embedding_base_url")

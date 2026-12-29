@@ -130,3 +130,44 @@ def test_embedding_factory_fails_closed_before_provider_invocation(monkeypatch) 
         ))
 
     provider.assert_not_awaited()
+
+
+def test_cached_documents_follow_current_eligibility_and_embedding_inputs(monkeypatch):
+    from prometheus_client import CollectorRegistry
+
+    from app.rag.cache import CacheTelemetry, EmbeddingCache
+
+    rb = Runbook("1", "Title", "payment", "1", "approved", "Body")
+    monkeypatch.setattr(retriever_module, "load_runbooks", lambda: [rb])
+    provider = AsyncMock(return_value=[1.0])
+    monkeypatch.setattr(embeddings.EmbeddingClient, "embed", provider)
+
+    async def run():
+        cache = EmbeddingCache(10, CacheTelemetry(CollectorRegistry()))
+
+        async def search(service="payment", **options):
+            settings = Settings(_env_file=None, **options)
+            return await RunbookRetriever(settings, cache=cache).search("query", service)
+
+        assert await search()
+        assert await search("other") == []
+        rb.status = "draft"
+        assert await search() == []
+        rb.status = "approved"
+        rb.title = "Updated"
+        assert await search()
+        rb.content = "Revised"
+        assert await search()
+        assert await search(embedding_model="other-model")
+        assert await search(embedding_base_url="https://other.example.org")
+        assert await search()
+        await cache.close()
+
+    asyncio.run(run())
+    inputs = [call.args[0] for call in provider.await_args_list]
+    assert inputs.count("search_query: query") == 6
+    assert [text for text in inputs if text.startswith("search_document: ")] == [
+        "search_document: Title\nBody",
+        "search_document: Updated\nBody",
+        *(["search_document: Updated\nRevised"] * 3),
+    ]

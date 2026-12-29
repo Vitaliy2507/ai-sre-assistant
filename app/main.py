@@ -25,8 +25,10 @@ from app.investigation_metrics import InstrumentedOrchestrator, InvestigationTel
 from app.metrics import metrics_registry
 from app.model_clients import create_llm_client
 from app.mcp_client import MCPClient, ToolExecutor
+from app.rag.cache import CacheTelemetry, EmbeddingCache
 from app.rag.context import build_runbook_context
 
+cache_metrics = CacheTelemetry(metrics_registry)
 webhook_metrics = WebhookTelemetry(metrics_registry)
 
 
@@ -36,11 +38,17 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.alertmanager_webhook_token = settings.alertmanager_webhook_token
     queue = InvestigationQueue(settings, webhook_metrics)
     application.state.investigations = queue
+    cache = EmbeddingCache(settings.rag_embedding_cache_max_entries, cache_metrics)
+    application.state.embedding_cache = cache
     queue.start()
     try:
         yield
     finally:
-        await queue.close()
+        with CancelScope(shield=True):
+            try:
+                await queue.close()
+            finally:
+                await cache.close()
 
 
 app = FastAPI(title="AI SRE Assistant", lifespan=lifespan)
@@ -92,7 +100,7 @@ def analyze_incident(incident: Incident):
 
 
 @asynccontextmanager
-async def open_orchestrator() -> AsyncIterator[Investigator]:
+async def open_orchestrator(cache: EmbeddingCache | None = None) -> AsyncIterator[Investigator]:
     settings = Settings()
     async with MCPClient.connect() as mcp_client:
         with CancelScope() as cleanup:
@@ -101,7 +109,7 @@ async def open_orchestrator() -> AsyncIterator[Investigator]:
                     orchestrator = AgentOrchestrator(
                         llm_client=create_llm_client(settings, http_client),
                         tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
-                        rag_context_provider=build_runbook_context,
+                        rag_context_provider=partial(build_runbook_context, cache=cache),
                         max_iterations=settings.max_agent_iterations,
                         max_tool_calls=settings.max_agent_tool_calls,
                         investigation_timeout_seconds=settings.investigation_timeout_seconds,
@@ -111,8 +119,8 @@ async def open_orchestrator() -> AsyncIterator[Investigator]:
                     cleanup.shield = True
 
 
-def get_orchestrator_factory() -> Callable[[], AbstractAsyncContextManager[Investigator]]:
-    return open_orchestrator
+def get_orchestrator_factory(request: Request) -> Callable[[], AbstractAsyncContextManager[Investigator]]:
+    return partial(open_orchestrator, cache=request.app.state.embedding_cache)
 
 
 @app.get("/health")

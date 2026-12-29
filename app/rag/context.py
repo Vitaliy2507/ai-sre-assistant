@@ -1,12 +1,15 @@
+from app.rag.cache import EmbeddingCache
 from app.rag.retriever import RunbookRetriever
 
 
 async def build_runbook_context(
     query: str,
     service: str | None = None,
+    *,
+    cache: EmbeddingCache | None = None,
 ) -> str:
 
-    retriever = RunbookRetriever()
+    retriever = RunbookRetriever(cache=cache)
 
     results = await retriever.search(
         query=query,

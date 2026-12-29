@@ -489,3 +489,28 @@ def test_deadline_returns_504_and_closes_resources(resources, monkeypatch):
     }
     assert events == RESOURCE_EVENTS
     assert not calls
+
+
+def test_document_cache_shared_across_investigations_until_shutdown(resources, monkeypatch):
+    from app.rag import context, embeddings, retriever
+    from app.rag.loader import Runbook
+
+    _, _, handler = resources
+    handler.side_effect = [
+        httpx.Response(200, json={"message": {"role": "assistant", "content": "Report"}})
+        for _ in range(3)
+    ]
+    monkeypatch.setattr(main, "build_runbook_context", context.build_runbook_context)
+    rb = Runbook("1", "Title", "payment", "1", "approved", "Body")
+    monkeypatch.setattr(retriever, "load_runbooks", lambda: [rb])
+    provider = AsyncMock(return_value=[1.0])
+    monkeypatch.setattr(embeddings.EmbeddingClient, "embed", provider)
+    for requests in (2, 1):
+        with TestClient(main.app) as client:
+            for _ in range(requests):
+                assert client.post("/incident/analyze", json=INCIDENT).status_code == 200
+            assert "ai_rag_embedding_cache_entries 1.0" in client.get("/metrics").text
+        assert main.metrics_registry.get_sample_value("ai_rag_embedding_cache_entries") == 0
+    inputs = [call.args[0] for call in provider.await_args_list]
+    assert sum(text.startswith("search_query: ") for text in inputs) == 3
+    assert inputs.count("search_document: Title\nBody") == 2
