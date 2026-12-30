@@ -77,6 +77,17 @@ using only the evidence already collected. Identify what remains unknown.
 """
 
 
+UNAVAILABLE_FINALIZATION_INSTRUCTIONS = """
+
+Partial report finalization:
+
+Diagnostic sources marked unavailable returned no usable information.
+Do not treat their failure as negative evidence or proof that an event did not occur.
+Identify unavailable sources and missing checks under Unknowns. Do not request
+or call tools. Use only successful diagnostic evidence in the required report format.
+"""
+
+
 def investigation_prompt(request: InvestigationRequest, context: str) -> str:
     incident = {"description": request.description}
     if request.service is not None:

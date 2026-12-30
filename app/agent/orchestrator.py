@@ -1,4 +1,5 @@
-from asyncio import get_running_loop, timeout
+import json
+from asyncio import CancelledError, get_running_loop, timeout
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from math import isfinite
@@ -8,7 +9,30 @@ from app.llm.client import ToolExecutionStatus
 from app.mcp_client import ToolExecutor, ToolRejectedError
 
 from .models import InvestigationMetrics, InvestigationRequest, InvestigationResult, InvestigationStatus
-from .prompts import BUDGET_FINALIZATION_INSTRUCTIONS, SYSTEM_PROMPT, investigation_prompt
+from .prompts import (
+    BUDGET_FINALIZATION_INSTRUCTIONS, SYSTEM_PROMPT, UNAVAILABLE_FINALIZATION_INSTRUCTIONS,
+    investigation_prompt,
+)
+
+
+def _has_evidence(content: str) -> bool:
+    """Check original successful output, never a cache wrapper or an error."""
+    text = content.strip()
+    if not text or text.casefold().startswith(("no logs", "no incident context", "no match", "no results")):
+        return False
+    if text.startswith(("{", "[")) or text in ('""', "null"):
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        if isinstance(data, dict):
+            if data.get("total_events") == 0:
+                return False
+            for key in ("timeline", "events", "matches", "logs", "results"):
+                if key in data:
+                    return bool(data[key])
+        return bool(data)
+    return True
 
 
 @dataclass
@@ -82,6 +106,8 @@ class AgentOrchestrator:
             TextMessage(role="user", content=investigation_prompt(request, context))
         ]
         tool_failure = None
+        has_evidence = False
+        unavailable: set[str] = set()
         metrics = progress.metrics
 
         for iteration in range(1, self._max_iterations + 1):
@@ -119,7 +145,7 @@ class AgentOrchestrator:
                     f"Tool call budget exceeded: {metrics.tool_requests} requested, "
                     f"limit {self._max_tool_calls}"
                 )
-                if metrics.executed and iteration < self._max_iterations:
+                if has_evidence and not tool_failure and iteration < self._max_iterations:
                     progress.iterations = iteration + 1
                     return await self._finalize_partial(messages, progress.iterations, metrics, reason)
                 return InvestigationResult(
@@ -133,25 +159,50 @@ class AgentOrchestrator:
             for position, call in enumerate(assistant.tool_calls, start=1):
                 try:
                     result = await executor.execute(call)
+                except CancelledError:
+                    # No ToolResult is returned for a deadline interrupted call.
+                    attempts = getattr(executor, "total_attempts", metrics.mcp_attempts)
+                    if attempts > metrics.mcp_attempts:
+                        metrics.failed += 1
+                    else:
+                        metrics.skipped += 1
+                    metrics.mcp_attempts = attempts
+                    metrics.skipped += batch_size - position
+                    raise
                 except ToolRejectedError as error:
                     metrics.rejected += 1
                     metrics.skipped += batch_size - position
                     return InvestigationResult(
                         InvestigationStatus.FAILED, iteration, error=str(error), metrics=metrics
                     )
-                metrics.mcp_attempts += int(result.mcp_attempted)
+                metrics.mcp_attempts += result.mcp_attempts
                 match result.execution_status:
                     case ToolExecutionStatus.EXECUTED:
                         metrics.executed += 1
+                        has_evidence |= _has_evidence(result.content)
                     case ToolExecutionStatus.CACHED:
                         metrics.cached += 1
                     case ToolExecutionStatus.INVALID:
                         metrics.invalid += 1
                     case ToolExecutionStatus.FAILED:
                         metrics.failed += 1
-                if result.is_error:
+                if result.transient_exhausted:
+                    unavailable.add(call.name)
+                elif result.is_error:
                     tool_failure = f"Diagnostic tool {call.name} failed"
                 messages.append(result)
+
+            # Finish validation and accounting for the entire requested batch first.
+            if unavailable:
+                reason = "Unavailable diagnostic sources: " + ", ".join(sorted(unavailable))
+                if tool_failure or not has_evidence or iteration == self._max_iterations:
+                    return InvestigationResult(
+                        InvestigationStatus.FAILED, iteration, error=tool_failure or reason, metrics=metrics
+                    )
+                progress.iterations = iteration + 1
+                return await self._finalize_partial(
+                    messages, progress.iterations, metrics, reason, UNAVAILABLE_FINALIZATION_INSTRUCTIONS
+                )
 
         return InvestigationResult(
             InvestigationStatus.ITERATION_LIMIT,
@@ -161,11 +212,12 @@ class AgentOrchestrator:
         )
 
     async def _finalize_partial(
-        self, messages: list[Message], iteration: int, metrics: InvestigationMetrics, reason: str
+        self, messages: list[Message], iteration: int, metrics: InvestigationMetrics, reason: str,
+        instructions: str = BUDGET_FINALIZATION_INSTRUCTIONS,
     ) -> InvestigationResult:
         try:
             response = await self._llm_client.complete(
-                LLMRequest(tuple(messages), SYSTEM_PROMPT + BUDGET_FINALIZATION_INSTRUCTIONS, tools=())
+                LLMRequest(tuple(messages), SYSTEM_PROMPT + instructions, tools=())
             )
         except LLMError as error:
             return InvestigationResult(

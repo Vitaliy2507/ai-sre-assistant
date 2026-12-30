@@ -27,6 +27,18 @@ class Settings(BaseSettings):
             raise ValueError("Maximum retry delay must be at least the base delay")
         return value
 
+    mcp_max_retries: int = Field(default=2, ge=0)
+    mcp_attempt_timeout_seconds: float = Field(default=10, gt=0, allow_inf_nan=False)
+    mcp_retry_base_delay: float = Field(default=0.5, gt=0, allow_inf_nan=False)
+    mcp_retry_max_delay: float = Field(default=3, gt=0, allow_inf_nan=False, validate_default=True)
+
+    @field_validator("mcp_retry_max_delay")
+    @classmethod
+    def validate_mcp_retry_limit(cls, value: float, info: ValidationInfo) -> float:
+        if value < info.data.get("mcp_retry_base_delay", 0):
+            raise ValueError("Maximum MCP retry delay must be at least the base delay")
+        return value
+
     embedding_base_url: HttpUrl = "http://localhost:11434"
     embedding_model: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] = "nomic-embed-text"
     embedding_request_timeout: float = Field(default=30.0, gt=0, allow_inf_nan=False)

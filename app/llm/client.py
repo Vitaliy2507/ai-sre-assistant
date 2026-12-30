@@ -33,6 +33,15 @@ class ToolResult:
     is_error: bool = False
     execution_status: ToolExecutionStatus | None = None
     mcp_attempted: bool = False
+    mcp_attempts: int = 0
+    transient_exhausted: bool = False
+
+    def __post_init__(self) -> None:
+        # Keep older callers that construct a single-attempt result compatible.
+        if self.mcp_attempted and not self.mcp_attempts:
+            object.__setattr__(self, "mcp_attempts", 1)
+        elif self.mcp_attempts:
+            object.__setattr__(self, "mcp_attempted", True)
 
     @property
     def call_id(self) -> str:

@@ -179,3 +179,59 @@ async def test_worker_starts_fresh_budget_after_dequeue_and_recovers(deadlines):
         assert registry.get_sample_value("ai_investigations_total", {"status": status}) == 1
         assert registry.get_sample_value("ai_investigation_iterations_sum", {"status": status}) == 1
         assert registry.get_sample_value("ai_background_investigations_total", {"outcome": status}) == 1
+
+
+@pytest.mark.parametrize("stage", ["backoff", "second_attempt", "success"])
+async def test_mcp_retries_share_deadline_and_logical_budget(stage, deadlines):
+    from anyio import WouldBlock
+    from mcp.types import CallToolResult, TextContent
+
+    from app.llm import ToolDefinition
+    from app.mcp_client import MCPClient, ToolExecutor
+    from app.metrics import metrics_registry
+
+    client = AsyncMock(spec=MCPClient)
+
+    async def transport(call):
+        if client.call_tool.await_count == 1:
+            raise WouldBlock()
+        if stage == "second_attempt":
+            await expire(deadlines)
+        if client.call_tool.await_count == 2:
+            raise WouldBlock()
+        return CallToolResult(content=[TextContent(type="text", text="event")])
+
+    async def sleep(delay):
+        if stage == "backoff":
+            await expire(deadlines)
+
+    client.call_tool.side_effect = transport
+    executor = ToolExecutor(
+        client, [ToolDefinition(CALL.name, "", {})], sleep=sleep, jitter=lambda low, high: low,
+        settings=Settings(_env_file=None, mcp_max_retries=2),
+    )
+    llm = AsyncMock()
+    llm.complete.side_effect = [TOOLS, REPORT]
+    registry = CollectorRegistry()
+    runner = InstrumentedOrchestrator(
+        agent(llm, discovery=AsyncMock(return_value=executor)), InvestigationTelemetry(registry)
+    )
+
+    def retries():
+        return metrics_registry.get_sample_value("ai_mcp_retries_total", {"reason": "backpressure"}) or 0
+
+    before = retries()
+    result = await runner.investigate(REQUEST)
+    attempts = {"backoff": 1, "second_attempt": 2, "success": 3}[stage]
+    success = stage == "success"
+    assert result.status == (InvestigationStatus.COMPLETED if success else InvestigationStatus.TIMEOUT)
+    assert result.iterations == (2 if success else 1)
+    assert result.metrics == InvestigationMetrics(
+        tool_requests=1, mcp_attempts=attempts, executed=int(success), failed=int(not success)
+    )
+    assert registry.get_sample_value("ai_tool_requests_total") == 1
+    assert registry.get_sample_value("ai_mcp_attempts_total") == attempts
+    outcome = "executed" if success else "failed"
+    assert registry.get_sample_value("ai_tool_results_total", {"outcome": outcome}) == 1
+    assert retries() - before == attempts - 1
+    assert client.call_tool.await_count == attempts

@@ -609,3 +609,73 @@ def test_iteration_limit_is_explicit(dependencies) -> None:
     assert result.report is None
     assert result.metrics == InvestigationMetrics(tool_requests=2, executed=2, mcp_attempts=2)
     assert llm.complete.await_count == session.call_tool.await_count == 2
+
+
+@pytest.mark.parametrize("evidence", [
+    "Payment timeout recorded", "", "  ", "No logs found for service: payment",
+    "No incident context found for: tx", "No matches", "[]", '{"timeline": [], "total_events": 0}',
+])
+def test_unavailable_source_requires_useful_evidence(dependencies, evidence):
+    from anyio import WouldBlock
+
+    from app.config import Settings
+
+    llm, session, rag = dependencies
+    first = ToolCall("search_logs", {})
+    second = ToolCall("get_incident_context", {})
+    llm.complete.side_effect = [
+        LLMResponse(AssistantMessage("", (first,))),
+        LLMResponse(AssistantMessage("", (first, second))),
+        LLMResponse(AssistantMessage("Observed timeout. Contact sre@example.org")),
+    ]
+    session.call_tool.side_effect = [
+        CallToolResult(content=[TextContent(type="text", text=evidence)]),
+        WouldBlock(), WouldBlock(), WouldBlock(),
+    ]
+    client = MCPClient(session)
+
+    async def discover():
+        return ToolExecutor(
+            client, await client.list_tools(), settings=Settings(_env_file=None, mcp_max_retries=2),
+            sleep=AsyncMock(), jitter=lambda low, high: low,
+        )
+
+    runner = AgentOrchestrator(llm, discover, rag, max_iterations=3, max_tool_calls=3)
+    result = asyncio.run(runner.investigate(InvestigationRequest("Delay")))
+    assert result.metrics == InvestigationMetrics(
+        tool_requests=3, executed=1, cached=1, failed=1, mcp_attempts=4
+    )
+    if evidence == "Payment timeout recorded":
+        assert result.status == InvestigationStatus.PARTIAL
+        assert result.iterations == 3
+        assert "Unavailable diagnostic sources: get_incident_context" in result.report
+        assert "[EMAIL]" in result.report
+        final = llm.complete.await_args.args[0]
+        assert final.tools == ()
+        assert "negative evidence" in final.system_instructions
+        assert "budget was exceeded" not in final.system_instructions
+        assert "Trust Boundaries" in final.system_instructions
+    else:
+        assert result.status == InvestigationStatus.FAILED
+        assert result.report is None
+        assert llm.complete.await_count == 2
+
+
+@pytest.mark.parametrize("last", ["restart_service", "unknown", "search_logs"])
+def test_exhaustion_cannot_hide_rejection_or_terminal_failure(dependencies, monkeypatch, last):
+    from anyio import WouldBlock
+
+    monkeypatch.setenv("MCP_MAX_RETRIES", "0")
+    llm, session, _ = dependencies
+    calls = (ToolCall("search_logs", {}), ToolCall("get_incident_context", {}), ToolCall(last, {"x": 1}))
+    llm.complete.side_effect = [LLMResponse(AssistantMessage("", calls))]
+    session.call_tool.side_effect = [
+        session.call_tool.return_value, WouldBlock(), CallToolResult(isError=True, content=[]),
+    ]
+    result = asyncio.run(build_agent(*dependencies).investigate(InvestigationRequest("Delay")))
+    assert result.status == InvestigationStatus.FAILED
+    assert result.report is None
+    assert result.metrics.rejected == int(last != "search_logs")
+    assert result.metrics.failed == (2 if last == "search_logs" else 1)
+    assert result.metrics.mcp_attempts == (3 if last == "search_logs" else 2)
+    llm.complete.assert_awaited_once()

@@ -169,3 +169,23 @@ def test_invalid_investigation_timeout(monkeypatch, value):
     monkeypatch.setenv("INVESTIGATION_TIMEOUT_SECONDS", value)
     with pytest.raises(ValidationError):
         Settings()
+
+
+def test_mcp_defaults_and_environment(monkeypatch):
+    s = Settings()
+    assert (s.mcp_max_retries, s.mcp_attempt_timeout_seconds,
+            s.mcp_retry_base_delay, s.mcp_retry_max_delay) == (2, 10, 0.5, 3)
+    monkeypatch.setenv("MCP_MAX_RETRIES", "0")
+    assert Settings().mcp_max_retries == 0
+
+
+@pytest.mark.parametrize("overrides", [
+    {"mcp_max_retries": -1}, {"mcp_max_retries": 1.5},
+    {"mcp_attempt_timeout_seconds": 0}, {"mcp_attempt_timeout_seconds": float("inf")},
+    {"mcp_retry_base_delay": -1}, {"mcp_retry_base_delay": float("nan")},
+    {"mcp_retry_max_delay": 0}, {"mcp_retry_max_delay": float("inf")},
+    {"mcp_retry_base_delay": 4}, {"mcp_retry_max_delay": 0.1},
+])
+def test_invalid_mcp_settings(overrides):
+    with pytest.raises(ValidationError):
+        Settings(**overrides)

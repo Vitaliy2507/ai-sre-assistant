@@ -108,7 +108,7 @@ async def open_orchestrator(cache: EmbeddingCache | None = None) -> AsyncIterato
                 try:
                     orchestrator = AgentOrchestrator(
                         llm_client=create_llm_client(settings, http_client),
-                        tool_executor_factory=partial(ToolExecutor.discover, mcp_client),
+                        tool_executor_factory=partial(ToolExecutor.discover, mcp_client, settings=settings),
                         rag_context_provider=partial(build_runbook_context, cache=cache),
                         max_iterations=settings.max_agent_iterations,
                         max_tool_calls=settings.max_agent_tool_calls,
